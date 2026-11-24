@@ -6,6 +6,7 @@ add_library(
   iceberg_copy_to_file.cpp
   iceberg_copy_on_write_delete.cpp
   iceberg_delete.cpp
+  iceberg_external_table.cpp
   iceberg_file_rewrite.cpp
   iceberg_insert.cpp
   iceberg_update.cpp
