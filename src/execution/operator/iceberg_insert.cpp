@@ -523,7 +523,7 @@ static unique_ptr<Expression> GetDateDiffFunction(ClientContext &context, const 
 	if (source_type == LogicalTypeId::TIMESTAMP_TZ_NS) {
 		target_type = LogicalType::TIMESTAMP_NS;
 	}
-	source = BoundCastExpression::AddDefaultCastToType(std::move(source), target_type);
+	source = BoundCastExpression::AddCastToType(context, std::move(source), target_type);
 	if (target_type.id() == LogicalTypeId::TIMESTAMP_NS) {
 		source = BoundCastExpression::Create(std::move(source), LogicalType::TIMESTAMP,
 		                                     BoundCastInfo(CastTimestampNsToTimestampFloor));
