@@ -17,6 +17,8 @@
 #include "catalog/rest/catalog_entry/table/iceberg_table.hpp"
 #include "core/metadata/iceberg_table_metadata.hpp"
 #include "catalog/rest/iceberg_file_credentials.hpp"
+#include "planning/iceberg_multi_file_list.hpp"
+#include "duckdb/common/multi_file/multi_file_states.hpp"
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
 
 namespace duckdb {
@@ -286,6 +288,22 @@ string IcebergUtils::GetStorageLocation(ClientContext &context, const string &in
 	return storage_location;
 }
 
+//! The metadata.json a table of another catalog than Iceberg's reads, if it is read with iceberg_scan: catalogs
+//! that hold tables of several formats (e.g. Gravitino or Glue) scan their Iceberg tables with it
+static string GetScannedMetadataPath(ClientContext &context, TableCatalogEntry &table, const string &input) {
+	unique_ptr<FunctionData> bind_data;
+	auto scan_function = table.GetScanFunction(context, bind_data);
+	if (scan_function.name != "iceberg_scan" || !bind_data) {
+		throw InvalidInputException("Table %s is not an Iceberg table", input);
+	}
+	auto &multi_file_data = bind_data->Cast<MultiFileBindData>();
+	if (!multi_file_data.file_list) {
+		throw InvalidInputException("Table %s is not an Iceberg table", input);
+	}
+	auto &file_list = multi_file_data.file_list->Cast<IcebergMultiFileList>();
+	return file_list.GetScanPlanner().GetPath();
+}
+
 IcebergResolvedMetadata IcebergUtils::ResolveTableMetadata(ClientContext &context, const string &input,
                                                            const IcebergOptions &options) {
 	{
@@ -293,7 +311,8 @@ IcebergResolvedMetadata IcebergUtils::ResolveTableMetadata(ClientContext &contex
 		if (catalog_entry && catalog_entry->type == CatalogType::TABLE_ENTRY) {
 			auto &table = catalog_entry->Cast<TableCatalogEntry>();
 			if (table.catalog.GetCatalogType() != "iceberg") {
-				throw InvalidInputException("Table %s is not an Iceberg table", input);
+				// read the metadata the table's own scan reads
+				return ResolveTableMetadata(context, GetScannedMetadataPath(context, table, input), options);
 			}
 
 			auto &iceberg_table = catalog_entry->Cast<IcebergTableSchemaVersion>();
