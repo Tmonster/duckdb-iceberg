@@ -40,7 +40,8 @@ public:
 	void VerifyCanAddSnapshot() const;
 
 	void AddSnapshot(IcebergSnapshotOperationType operation, vector<IcebergManifestEntry> &&data_files,
-	                 IcebergManifestDeletes &&altered_manifests, bool merge_action = false);
+	                 IcebergManifestDeletes &&altered_manifests, bool merge_action = false,
+	                 optional<IcebergWrittenManifest> written_manifest = optional<IcebergWrittenManifest>());
 	void AddDeleteSnapshot(partitioned_manifest_entry_map_t &&delete_files, IcebergManifestDeletes &&altered_manifests,
 	                       bool merge_action = false);
 	void AddUpdateSnapshot(partitioned_manifest_entry_map_t &&delete_files, vector<IcebergManifestEntry> &&data_files,

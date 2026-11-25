@@ -15,6 +15,19 @@
 namespace duckdb {
 struct IcebergTableMetadata;
 
+//! Every Iceberg manifest and manifest list is written through these: the snapshot writer of Iceberg's own commits
+//! and the table functions iceberg_copy_to_manifest / iceberg_write_manifest_list, which other catalogs use
+struct IcebergManifestWrites {
+	//! A new manifest's path, in the table's metadata directory
+	static string NewManifestPath(ClientContext &context, const IcebergTableMetadata &metadata);
+	//! Writes `entries` as the manifest at `path`; returns its length
+	static int64_t WriteManifest(ClientContext &context, const IcebergTableMetadata &metadata,
+	                             const IcebergManifestMetadata &manifest_metadata,
+	                             const vector<IcebergManifestEntry> &entries, const string &path);
+	static void WriteManifestList(ClientContext &context, const IcebergTableMetadata &metadata,
+	                              const IcebergManifestList &manifest_list);
+};
+
 //! A manifest written before the snapshot that adds it. Its ADDED entries leave snapshot id, sequence numbers and
 //! (V3) first row ids unset: they inherit them from the manifest list entry, which the snapshot writer creates
 //! (IcebergSnapshotWriter::AddWrittenManifest). This is what iceberg_copy_to_manifest returns, one row per manifest,

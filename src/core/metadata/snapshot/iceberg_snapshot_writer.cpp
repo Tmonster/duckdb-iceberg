@@ -32,9 +32,7 @@ IcebergSnapshotWriter::IcebergSnapshotWriter(ClientContext &context, const Icebe
                                              sequence_number_t sequence_number, IcebergRowIdAllocator &row_ids,
                                              vector<string> &created_metadata_files,
                                              optional_ptr<const IcebergSnapshot> parent)
-    : context(context), table_metadata(table_metadata), db(DatabaseInstance::GetDatabase(context)),
-      avro_copy(IcebergUtils::GetCopyFunction(context, "avro").function),
-      created_metadata_files(created_metadata_files),
+    : context(context), table_metadata(table_metadata), created_metadata_files(created_metadata_files),
       snapshot(CreateSnapshot(context, table_metadata, schema_id, operation, sequence_number, parent)),
       manifest_list(snapshot.manifest_list), row_ids(row_ids) {
 }
@@ -60,14 +58,12 @@ IcebergManifestListEntry IcebergSnapshotWriter::WriteManifestFile(const IcebergM
 	auto metadata = GetWriteMetadata(source_metadata);
 	auto manifest =
 	    IcebergManifest::CreateFromEntries(*snapshot.sequence_number, table_metadata, metadata, entries, first_row_id);
-	auto &fs = FileSystem::GetFileSystem(context);
-	auto path =
-	    fs.JoinPath(table_metadata.GetMetadataPath(fs), UUID::ToString(UUID::GenerateRandomUUID()) + "-m0.avro");
+	auto path = IcebergManifestWrites::NewManifestPath(context, table_metadata);
 	if (!manifest.min_sequence_number || *manifest.min_sequence_number > manifest.sequence_number) {
 		manifest.min_sequence_number = manifest.sequence_number;
 	}
 	created_metadata_files.push_back(path);
-	auto length = manifest_file::WriteToFile(table_metadata, metadata, entries, path, avro_copy, db, context);
+	auto length = IcebergManifestWrites::WriteManifest(context, table_metadata, metadata, entries, path);
 	IcebergManifestFile file(std::move(path), length, snapshot.snapshot_id, std::move(manifest));
 	return IcebergManifestListEntry(std::move(file), std::move(metadata), std::move(entries));
 }
@@ -110,8 +106,7 @@ void IcebergSnapshotWriter::SetTotalFilesSize(int64_t total_files_size) {
 
 IcebergWrittenSnapshot IcebergWrittenSnapshot::Create(IcebergSnapshotWriter writer) {
 	writer.created_metadata_files.push_back(writer.snapshot.manifest_list);
-	manifest_list::WriteToFile(writer.table_metadata, writer.manifest_list, writer.avro_copy, writer.db,
-	                           writer.context);
+	IcebergManifestWrites::WriteManifestList(writer.context, writer.table_metadata, writer.manifest_list);
 	if (writer.table_metadata.iceberg_version >= 3) {
 		writer.row_ids.CompleteSnapshot(writer.snapshot);
 	}

@@ -63,6 +63,25 @@ ManifestPartitions PartitionsFromValue(const Value &value) {
 
 } // namespace
 
+string IcebergManifestWrites::NewManifestPath(ClientContext &context, const IcebergTableMetadata &metadata) {
+	auto &fs = FileSystem::GetFileSystem(context);
+	return fs.JoinPath(metadata.GetMetadataPath(fs), UUID::ToString(UUID::GenerateRandomUUID()) + "-m0.avro");
+}
+
+int64_t IcebergManifestWrites::WriteManifest(ClientContext &context, const IcebergTableMetadata &metadata,
+                                             const IcebergManifestMetadata &manifest_metadata,
+                                             const vector<IcebergManifestEntry> &entries, const string &path) {
+	auto &avro_copy = IcebergUtils::GetCopyFunction(context, "avro").function;
+	return NumericCast<int64_t>(manifest_file::WriteToFile(metadata, manifest_metadata, entries, path, avro_copy,
+	                                                       DatabaseInstance::GetDatabase(context), context));
+}
+
+void IcebergManifestWrites::WriteManifestList(ClientContext &context, const IcebergTableMetadata &metadata,
+                                              const IcebergManifestList &manifest_list) {
+	auto &avro_copy = IcebergUtils::GetCopyFunction(context, "avro").function;
+	manifest_list::WriteToFile(metadata, manifest_list, avro_copy, DatabaseInstance::GetDatabase(context), context);
+}
+
 IcebergWrittenManifest IcebergWrittenManifest::Write(ClientContext &context, const IcebergTableMetadata &metadata,
                                                      const vector<IcebergManifestEntry> &entries) {
 	if (entries.empty()) {
@@ -76,14 +95,10 @@ IcebergWrittenManifest IcebergWrittenManifest::Write(ClientContext &context, con
 	auto manifest_metadata = IcebergManifestMetadata::FromTableMetadata(metadata, IcebergManifestContentType::DATA);
 	// the sequence number and first row id are assigned by the manifest list entry, the entries inherit them
 	auto manifest = IcebergManifest::CreateFromEntries(0, metadata, manifest_metadata, entries, optional<int64_t>());
-	auto &fs = FileSystem::GetFileSystem(context);
 	IcebergWrittenManifest result;
-	result.manifest_path =
-	    fs.JoinPath(metadata.GetMetadataPath(fs), UUID::ToString(UUID::GenerateRandomUUID()) + "-m0.avro");
-	auto &avro_copy = IcebergUtils::GetCopyFunction(context, "avro").function;
+	result.manifest_path = IcebergManifestWrites::NewManifestPath(context, metadata);
 	result.manifest_length =
-	    NumericCast<int64_t>(manifest_file::WriteToFile(metadata, manifest_metadata, entries, result.manifest_path,
-	                                                    avro_copy, DatabaseInstance::GetDatabase(context), context));
+	    IcebergManifestWrites::WriteManifest(context, metadata, manifest_metadata, entries, result.manifest_path);
 	result.partition_spec_id = manifest.partition_spec_id;
 	result.content = IcebergManifestContentType::DATA;
 	result.added_files_count = NumericCast<int64_t>(entries.size());

@@ -1,4 +1,5 @@
 #include "execution/operator/iceberg_insert.hpp"
+#include "core/metadata/manifest/iceberg_written_manifest.hpp"
 
 #include "duckdb/catalog/catalog_entry/copy_function_catalog_entry.hpp"
 #include "duckdb/logging/logger.hpp"
@@ -410,11 +411,19 @@ SinkFinalizeType IcebergInsert::Finalize(Pipeline &pipeline, Event &event, Clien
 	} else {
 		// Stage an INSERT statement or a MERGE insert action; the latter may join an overwrite snapshot.
 		if (!written_files.empty()) {
+			// An INSERT writes its manifest now, as iceberg_copy_to_manifest does: the commit then only adds it to
+			// the manifest list (iceberg_write_manifest_list). MERGE actions share a snapshot, so they are written at
+			// commit.
+			optional<IcebergWrittenManifest> written_manifest;
+			auto &table_metadata = table_info.GetMetadata();
+			if (!merge_action && table_metadata.iceberg_version >= 2) {
+				written_manifest = IcebergWrittenManifest::Write(context, table_metadata, written_files);
+			}
 			ApplyTableUpdate(table_info, iceberg_transaction, [&](IcebergTable &tbl) {
 				auto &transaction_data = tbl.GetOrCreateTransactionData(iceberg_transaction);
 				IcebergManifestDeletes empty_deletes;
 				transaction_data.AddSnapshot(IcebergSnapshotOperationType::APPEND, std::move(written_files),
-				                             std::move(empty_deletes), merge_action);
+				                             std::move(empty_deletes), merge_action, std::move(written_manifest));
 			});
 		}
 	}

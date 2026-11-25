@@ -52,8 +52,6 @@ private:
 
 	ClientContext &context;
 	const IcebergTableMetadata &table_metadata;
-	DatabaseInstance &db;
-	CopyFunction &avro_copy;
 	//! Register paths before writing; the caller decides cleanup based on the publication outcome.
 	vector<string> &created_metadata_files;
 	IcebergSnapshot snapshot;

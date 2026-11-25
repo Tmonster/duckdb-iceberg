@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/metadata/manifest/iceberg_manifest_list.hpp"
+#include "core/metadata/manifest/iceberg_written_manifest.hpp"
 
 namespace duckdb {
 
@@ -18,6 +19,15 @@ public:
 		return entries;
 	}
 
+	//! The manifest of the entries, if it was written when the statement finished (iceberg_copy_to_manifest's
+	//! IcebergWrittenManifest::Write): the commit then only adds it to the manifest list
+	const optional<IcebergWrittenManifest> &GetWrittenManifest() const {
+		return written_manifest;
+	}
+	void SetWrittenManifest(IcebergWrittenManifest manifest) {
+		written_manifest = std::move(manifest);
+	}
+
 	//! Adapt to the scanner's manifest representation without allocating a file path.
 	//! Sequence numbers order deletes within the scan. Row IDs are assigned only at commit.
 	IcebergManifestListEntry CreateScanEntry(const IcebergTableMetadata &table_metadata,
@@ -26,6 +36,7 @@ public:
 private:
 	IcebergManifestMetadata metadata;
 	vector<IcebergManifestEntry> entries;
+	optional<IcebergWrittenManifest> written_manifest;
 };
 
 } // namespace duckdb

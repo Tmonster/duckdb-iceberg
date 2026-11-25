@@ -326,6 +326,13 @@ void IcebergTransaction::CleanupFiles() {
 
 				auto &add_snapshot = update->Cast<IcebergAddSnapshot>();
 				for (const auto &manifest : add_snapshot.GetPendingManifests()) {
+					// the manifest an INSERT wrote when it finished
+					if (manifest.GetWrittenManifest()) {
+						auto &path = manifest.GetWrittenManifest()->manifest_path;
+						if (seen_paths.insert(path).second) {
+							data_files.push_back(path);
+						}
+					}
 					for (const auto &manifest_entry : manifest.GetEntries()) {
 						// Several deletion-vector entries can reference the same physical Puffin file.
 						const auto &path = manifest_entry.data_file.file_path;

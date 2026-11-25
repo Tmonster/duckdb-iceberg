@@ -2,6 +2,8 @@
 
 #include "catalog/rest/catalog_entry/table/iceberg_table.hpp"
 #include "core/metadata/snapshot/iceberg_snapshot_writer.hpp"
+#include "catalog/rest/transaction/iceberg_transaction_data.hpp"
+#include "core/metadata/manifest/iceberg_written_manifest.hpp"
 
 namespace duckdb {
 
@@ -22,8 +24,16 @@ void IcebergAddSnapshot::CreateUpdate(DatabaseInstance &db, ClientContext &conte
                                       IcebergCommitState &commit_state) const {
 	auto writer =
 	    commit_state.CreateSnapshotWriter(schema_id, operation, manifest_deletes ? &*manifest_deletes : nullptr);
+	// A manifest written when its statement finished is only added to the manifest list, unless a later statement of
+	// the transaction invalidated files: the written manifest may hold them, so the entries are written again
+	auto &transaction_data = commit_state.table_info.transaction_data;
+	bool use_written = !manifest_deletes && !(transaction_data && transaction_data->HasInvalidatedFiles());
 	for (const auto &manifest : pending_manifests) {
-		writer.WriteManifest(manifest);
+		if (use_written && manifest.GetWrittenManifest()) {
+			writer.AddWrittenManifest(*manifest.GetWrittenManifest());
+		} else {
+			writer.WriteManifest(manifest);
+		}
 	}
 	commit_state.AddWrittenSnapshot(IcebergWrittenSnapshot::Create(std::move(writer)));
 }

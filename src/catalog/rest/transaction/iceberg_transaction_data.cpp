@@ -240,7 +240,8 @@ void IcebergTransactionData::CacheExistingManifestList(lock_guard<mutex> &guard,
 
 void IcebergTransactionData::AddSnapshot(IcebergSnapshotOperationType operation,
                                          vector<IcebergManifestEntry> &&data_files,
-                                         IcebergManifestDeletes &&altered_manifests, bool merge_action) {
+                                         IcebergManifestDeletes &&altered_manifests, bool merge_action,
+                                         optional<IcebergWrittenManifest> written_manifest) {
 	//! Serialize snapshot operations so transaction scans retain their insertion order.
 	lock_guard<mutex> guard(lock);
 	VerifyNoSnapshotExpiration(updates, "Data changes");
@@ -265,7 +266,11 @@ void IcebergTransactionData::AddSnapshot(IcebergSnapshotOperationType operation,
 	auto add_snapshot = make_uniq<IcebergAddSnapshot>(table_info, operation);
 	//! A REPLACE may only remove fully deleted input files, without adding any data files.
 	if (!data_files.empty()) {
-		add_snapshot->AddPendingManifest(IcebergPendingManifest(manifest_metadata, std::move(data_files)));
+		IcebergPendingManifest pending(manifest_metadata, std::move(data_files));
+		if (written_manifest) {
+			pending.SetWrittenManifest(std::move(*written_manifest));
+		}
+		add_snapshot->AddPendingManifest(std::move(pending));
 	}
 	// make sure we are still inserting into the current schema
 	if (table_metadata.current_snapshot_id) {
