@@ -7,6 +7,7 @@
 namespace duckdb {
 
 class IcebergSnapshotWriter;
+struct IcebergWrittenManifest;
 
 //! Metadata files have been written, but publication is still the caller's responsibility.
 struct IcebergWrittenSnapshot {
@@ -33,9 +34,9 @@ public:
 	//! Carry forward a written manifest without changing its identity or counting its rows again.
 	void AddExistingManifest(IcebergManifestListEntry manifest);
 	void WriteManifest(const IcebergPendingManifest &manifest);
-	//! Add a data manifest that was written before this snapshot, with entries that inherit their identity: it gets
-	//! this snapshot's id and sequence number (iceberg_copy_to_manifest)
-	void AddWrittenDataManifest(string path, int64_t length, IcebergManifest manifest, int64_t added_files_size);
+	//! Add a manifest that was written before this snapshot (IcebergWrittenManifest): its entries inherit this
+	//! snapshot's id and sequence number, and (V3) the first row id the manifest list assigns
+	void AddWrittenManifest(const IcebergWrittenManifest &manifest);
 	//! Rewrites preserve row lineage and do not count as newly added data.
 	IcebergManifestListEntry WriteReplacementManifest(const IcebergManifestMetadata &metadata,
 	                                                  vector<IcebergManifestEntry> entries,

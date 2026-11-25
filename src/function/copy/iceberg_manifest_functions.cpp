@@ -9,19 +9,17 @@
 //       iceberg_copy_to_manifest(TABLE, metadata.json)    data files -> one manifest per thread
 //         COPY TO parquet (FIELD_IDS ..., RETURN_STATS)   data files, one row of statistics each
 //
-// The manifests are written before the snapshot exists: their ADDED entries leave snapshot id and sequence numbers
-// unset, and inherit those of the manifest list entry that adds them (Iceberg spec, "Sequence Number Inheritance").
+// The manifests are written before the snapshot exists (IcebergWrittenManifest): their ADDED entries inherit snapshot
+// id, sequence numbers and (V3) first row ids from the manifest list entry that adds them.
 //===----------------------------------------------------------------------===//
 
 #include "duckdb/common/json_document.hpp"
-#include "duckdb/common/types/uuid.hpp"
 #include "duckdb/function/table_function.hpp"
-#include "duckdb/main/database.hpp"
 
 #include "common/iceberg_utils.hpp"
 #include "core/metadata/iceberg_table_metadata.hpp"
-#include "core/metadata/manifest/iceberg_manifest.hpp"
 #include "core/metadata/manifest/iceberg_manifest_list.hpp"
+#include "core/metadata/manifest/iceberg_written_manifest.hpp"
 #include "core/metadata/snapshot/iceberg_snapshot_writer.hpp"
 #include "execution/operator/iceberg_insert.hpp"
 #include "function/iceberg_functions.hpp"
@@ -33,25 +31,6 @@ namespace duckdb {
 
 namespace {
 
-LogicalType FieldSummaryListType() {
-	child_list_t<LogicalType> children;
-	children.emplace_back("contains_null", LogicalType::BOOLEAN);
-	children.emplace_back("contains_nan", LogicalType::BOOLEAN);
-	children.emplace_back("lower_bound", LogicalType::BLOB);
-	children.emplace_back("upper_bound", LogicalType::BLOB);
-	return LogicalType::LIST(LogicalType::STRUCT(std::move(children)));
-}
-
-//! The rows of iceberg_copy_to_manifest, one per written manifest: the fields of a manifest list entry that are known
-//! before the snapshot, and the size of the added data files (for the snapshot summary)
-void ManifestColumns(vector<LogicalType> &types, vector<Identifier> &names) {
-	names = {Identifier("manifest_path"),     Identifier("manifest_length"),  Identifier("partition_spec_id"),
-	         Identifier("content"),           Identifier("added_files_count"), Identifier("added_rows_count"),
-	         Identifier("added_files_size"), Identifier("partitions")};
-	types = {LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::INTEGER, LogicalType::INTEGER,
-	         LogicalType::BIGINT,  LogicalType::BIGINT, LogicalType::BIGINT,  FieldSummaryListType()};
-}
-
 shared_ptr<const IcebergTableMetadata> LoadMetadata(ClientContext &context, TableFunctionBindInput &input,
                                                     const char *function_name, string &metadata_path) {
 	if (input.inputs.size() != 2 || input.inputs[1].IsNull()) {
@@ -59,8 +38,9 @@ shared_ptr<const IcebergTableMetadata> LoadMetadata(ClientContext &context, Tabl
 	}
 	metadata_path = input.inputs[1].GetValue<string>();
 	auto metadata = IcebergUtils::ResolveTableMetadata(context, metadata_path, IcebergOptions()).metadata;
-	if (metadata->iceberg_version != 2) {
-		throw NotImplementedException("%s supports Iceberg V2 tables, not V%d", function_name,
+	if (metadata->iceberg_version < 2) {
+		// V1 manifest entries name their snapshot, so they can't be written before it
+		throw NotImplementedException("%s supports Iceberg V2 and V3 tables, not V%d", function_name,
 		                              metadata->iceberg_version);
 	}
 	return metadata;
@@ -78,12 +58,14 @@ unique_ptr<FunctionData> CopyToManifestBind(ClientContext &context, TableFunctio
                                             vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto expected = GetCopyFunctionReturnLogicalTypes(CopyFunctionReturnType::WRITTEN_FILE_STATISTICS);
 	if (input.input_table_types.size() != expected.size()) {
-		throw BinderException("iceberg_copy_to_manifest takes the rows of a COPY ... (RETURN_STATS): %d columns, not %d",
-		                      expected.size(), input.input_table_types.size());
+		throw BinderException(
+		    "iceberg_copy_to_manifest takes the rows of a COPY ... (RETURN_STATS): %d columns, not %d", expected.size(),
+		    input.input_table_types.size());
 	}
 	auto result = make_uniq<IcebergManifestFunctionData>();
 	result->metadata = LoadMetadata(context, input, "iceberg_copy_to_manifest", result->metadata_path);
-	ManifestColumns(return_types, names);
+	return_types = IcebergWrittenManifest::Types();
+	names = IcebergWrittenManifest::Names();
 	return std::move(result);
 }
 
@@ -119,58 +101,21 @@ OperatorResultType CopyToManifestFunction(ExecutionContext &context, TableFuncti
 	if (count > 0) {
 		state.files.AddFiles(input, bind_data.metadata_path, *bind_data.metadata);
 	}
-	output.SetCardinality(0);
+	output.SetChildCardinality(0);
 	return OperatorResultType::NEED_MORE_INPUT;
 }
 
-OperatorFinalizeResultType CopyToManifestFinal(ExecutionContext &context, TableFunctionInput &data,
-                                               DataChunk &output) {
+OperatorFinalizeResultType CopyToManifestFinal(ExecutionContext &context, TableFunctionInput &data, DataChunk &output) {
 	auto &bind_data = data.bind_data->Cast<IcebergManifestFunctionData>();
 	auto &state = data.local_state->Cast<CopyToManifestLocalState>();
 	auto entries = std::move(state.files.written_files);
 	state.files.written_files.clear();
 	if (entries.empty()) {
-		output.SetCardinality(0);
+		output.SetChildCardinality(0);
 		return OperatorFinalizeResultType::FINISHED;
 	}
-	auto &client = context.client;
-	auto &metadata = *bind_data.metadata;
-	auto manifest_metadata = IcebergManifestMetadata::FromTableMetadata(metadata, IcebergManifestContentType::DATA);
-	// the sequence number is assigned by the manifest list that adds the manifest; the entries inherit it
-	auto manifest = IcebergManifest::CreateFromEntries(0, metadata, manifest_metadata, entries, optional<int64_t>());
-	auto &fs = FileSystem::GetFileSystem(client);
-	auto path = fs.JoinPath(metadata.GetMetadataPath(fs), UUID::ToString(UUID::GenerateRandomUUID()) + "-m0.avro");
-	auto &avro_copy = IcebergUtils::GetCopyFunction(client, "avro").function;
-	auto length = manifest_file::WriteToFile(metadata, manifest_metadata, entries, path, avro_copy,
-	                                         DatabaseInstance::GetDatabase(client), client);
-	int64_t files_size = 0;
-	for (auto &entry : entries) {
-		files_size += entry.data_file.file_size_in_bytes;
-	}
-
-	Value partitions(FieldSummaryListType());
-	if (manifest.partitions.has_partitions) {
-		vector<Value> summaries;
-		for (auto &summary : manifest.partitions.field_summary) {
-			child_list_t<Value> fields;
-			fields.emplace_back("contains_null", Value::BOOLEAN(summary.contains_null));
-			fields.emplace_back("contains_nan",
-			                    summary.contains_nan ? Value::BOOLEAN(*summary.contains_nan) : Value(LogicalType::BOOLEAN));
-			fields.emplace_back("lower_bound", summary.lower_bound.DefaultCastAs(LogicalType::BLOB));
-			fields.emplace_back("upper_bound", summary.upper_bound.DefaultCastAs(LogicalType::BLOB));
-			summaries.push_back(Value::STRUCT(std::move(fields)));
-		}
-		partitions = Value::LIST(ListType::GetChildType(FieldSummaryListType()), std::move(summaries));
-	}
-	output.SetValue(0, 0, Value(path));
-	output.SetValue(1, 0, Value::BIGINT(length));
-	output.SetValue(2, 0, Value::INTEGER(manifest.partition_spec_id));
-	output.SetValue(3, 0, Value::INTEGER(static_cast<int32_t>(IcebergManifestContentType::DATA)));
-	output.SetValue(4, 0, Value::BIGINT(NumericCast<int64_t>(entries.size())));
-	output.SetValue(5, 0, Value::BIGINT(NumericCast<int64_t>(state.files.insert_count.load())));
-	output.SetValue(6, 0, Value::BIGINT(files_size));
-	output.SetValue(7, 0, partitions);
-	output.SetCardinality(1);
+	IcebergWrittenManifest::Write(context.client, *bind_data.metadata, entries).Append(output);
+	output.SetChildCardinality(1);
 	return OperatorFinalizeResultType::FINISHED;
 }
 
@@ -179,10 +124,7 @@ OperatorFinalizeResultType CopyToManifestFinal(ExecutionContext &context, TableF
 //===--------------------------------------------------------------------===//
 unique_ptr<FunctionData> WriteManifestListBind(ClientContext &context, TableFunctionBindInput &input,
                                                vector<LogicalType> &return_types, vector<Identifier> &names) {
-	vector<LogicalType> manifest_types;
-	vector<Identifier> manifest_names;
-	ManifestColumns(manifest_types, manifest_names);
-	if (input.input_table_types != manifest_types) {
+	if (input.input_table_types != IcebergWrittenManifest::Types()) {
 		throw BinderException("iceberg_write_manifest_list takes the rows of iceberg_copy_to_manifest");
 	}
 	auto result = make_uniq<IcebergManifestFunctionData>();
@@ -203,7 +145,7 @@ struct WriteManifestListGlobalState : public GlobalTableFunctionState {
 };
 
 struct WriteManifestListLocalState : public LocalTableFunctionState {
-	vector<vector<Value>> manifests;
+	vector<IcebergWrittenManifest> manifests;
 };
 
 unique_ptr<GlobalTableFunctionState> WriteManifestListInitGlobal(ClientContext &context,
@@ -211,8 +153,7 @@ unique_ptr<GlobalTableFunctionState> WriteManifestListInitGlobal(ClientContext &
 	return make_uniq<WriteManifestListGlobalState>();
 }
 
-unique_ptr<LocalTableFunctionState> WriteManifestListInitLocal(ExecutionContext &context,
-                                                               TableFunctionInitInput &input,
+unique_ptr<LocalTableFunctionState> WriteManifestListInitLocal(ExecutionContext &context, TableFunctionInitInput &input,
                                                                GlobalTableFunctionState *global_state) {
 	return make_uniq<WriteManifestListLocalState>();
 }
@@ -221,36 +162,10 @@ OperatorResultType WriteManifestListFunction(ExecutionContext &context, TableFun
                                              DataChunk &output) {
 	auto &state = data.local_state->Cast<WriteManifestListLocalState>();
 	for (idx_t row = 0; row < input.size(); row++) {
-		vector<Value> manifest;
-		for (idx_t col = 0; col < input.ColumnCount(); col++) {
-			manifest.push_back(input.GetValue(col, row));
-		}
-		state.manifests.push_back(std::move(manifest));
+		state.manifests.push_back(IcebergWrittenManifest::FromChunk(input, row));
 	}
-	output.SetCardinality(0);
+	output.SetChildCardinality(0);
 	return OperatorResultType::NEED_MORE_INPUT;
-}
-
-ManifestPartitions PartitionsFromValue(const Value &value) {
-	ManifestPartitions result;
-	if (value.IsNull()) {
-		return result;
-	}
-	result.has_partitions = true;
-	for (auto &summary_value : ListValue::GetChildren(value)) {
-		auto &fields = StructValue::GetChildren(summary_value);
-		FieldSummary summary;
-		summary.contains_null = !fields[0].IsNull() && fields[0].GetValue<bool>();
-		if (!fields[1].IsNull()) {
-			summary.contains_nan = fields[1].GetValue<bool>();
-		} else {
-			summary.contains_nan.reset();
-		}
-		summary.lower_bound = fields[2];
-		summary.upper_bound = fields[3];
-		result.field_summary.push_back(std::move(summary));
-	}
-	return result;
 }
 
 template <class RESTObject>
@@ -310,9 +225,9 @@ OperatorFinalizeResultType WriteManifestListFinal(ExecutionContext &context, Tab
 	auto &bind_data = data.bind_data->Cast<IcebergManifestFunctionData>();
 	auto &global_state = data.global_state->Cast<WriteManifestListGlobalState>();
 	auto &state = data.local_state->Cast<WriteManifestListLocalState>();
-	output.SetCardinality(0);
 	if (state.manifests.empty()) {
 		// nothing was written: no snapshot
+		output.SetChildCardinality(0);
 		return OperatorFinalizeResultType::FINISHED;
 	}
 	{
@@ -336,7 +251,8 @@ OperatorFinalizeResultType WriteManifestListFinal(ExecutionContext &context, Tab
 		IcebergManifestList::LoadManifestFiles(snapshot_info, metadata, client, existing_manifests);
 	}
 	auto sequence_number = IcebergSnapshot::NextSequenceNumber(metadata.last_sequence_number);
-	IcebergRowIdAllocator row_ids(0);
+	// V3: the new manifests get the row ids from the table's next-row-id on
+	IcebergRowIdAllocator row_ids(metadata.next_row_id ? *metadata.next_row_id : 0);
 	vector<string> written_files;
 	IcebergSnapshotWriter writer(client, metadata, metadata.GetCurrentSchemaId(), IcebergSnapshotOperationType::APPEND,
 	                             sequence_number, row_ids, written_files, parent);
@@ -344,26 +260,19 @@ OperatorFinalizeResultType WriteManifestListFinal(ExecutionContext &context, Tab
 		writer.AddExistingManifest(std::move(manifest));
 	}
 	int64_t added_rows = 0;
-	for (auto &row : state.manifests) {
-		IcebergManifest manifest(row[2].GetValue<int32_t>(), IcebergManifestContentType::DATA, sequence_number);
-		auto counts = IcebergManifestCounts::Zero();
-		counts.added_files_count = NumericCast<idx_t>(row[4].GetValue<int64_t>());
-		counts.added_rows_count = NumericCast<idx_t>(row[5].GetValue<int64_t>());
-		manifest.counts = counts;
-		manifest.partitions = PartitionsFromValue(row[7]);
-		added_rows += row[5].GetValue<int64_t>();
-		writer.AddWrittenDataManifest(row[0].GetValue<string>(), row[1].GetValue<int64_t>(), std::move(manifest),
-		                              row[6].GetValue<int64_t>());
+	for (auto &manifest : state.manifests) {
+		added_rows += manifest.added_rows_count;
+		writer.AddWrittenManifest(manifest);
 	}
 	auto written = IcebergWrittenSnapshot::Create(std::move(writer));
 	auto &snapshot = written.snapshot;
 
-	output.SetValue(0, 0, Value::BIGINT(snapshot.snapshot_id));
-	output.SetValue(1, 0, Value::BIGINT(sequence_number));
-	output.SetValue(2, 0, Value(snapshot.manifest_list));
-	output.SetValue(3, 0, Value::BIGINT(added_rows));
-	output.SetValue(4, 0, Value(CreateCommitRequest(metadata, parent, snapshot)));
-	output.SetCardinality(1);
+	output.data[0].Append(Value::BIGINT(snapshot.snapshot_id));
+	output.data[1].Append(Value::BIGINT(sequence_number));
+	output.data[2].Append(Value(snapshot.manifest_list));
+	output.data[3].Append(Value::BIGINT(added_rows));
+	output.data[4].Append(Value(CreateCommitRequest(metadata, parent, snapshot)));
+	output.SetChildCardinality(1);
 	return OperatorFinalizeResultType::FINISHED;
 }
 

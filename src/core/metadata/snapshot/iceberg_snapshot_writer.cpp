@@ -1,4 +1,5 @@
 #include "core/metadata/snapshot/iceberg_snapshot_writer.hpp"
+#include "core/metadata/manifest/iceberg_written_manifest.hpp"
 
 #include "common/iceberg_utils.hpp"
 #include "core/metadata/iceberg_table_metadata.hpp"
@@ -81,19 +82,15 @@ void IcebergSnapshotWriter::WriteManifest(const IcebergPendingManifest &pending)
 	AddExistingManifest(std::move(manifest));
 }
 
-void IcebergSnapshotWriter::AddWrittenDataManifest(string path, int64_t length, IcebergManifest manifest,
-                                                   int64_t added_files_size) {
-	if (table_metadata.iceberg_version >= 3) {
+void IcebergSnapshotWriter::AddWrittenManifest(const IcebergWrittenManifest &written) {
+	if (table_metadata.iceberg_version < 2) {
 		throw NotImplementedException("Adding a manifest written before its snapshot to a V%d table",
 		                              table_metadata.iceberg_version);
 	}
-	manifest.sequence_number = *snapshot.sequence_number;
-	manifest.min_sequence_number = *snapshot.sequence_number;
-	auto &counts = manifest.counts;
-	int64_t files = counts && counts->added_files_count ? NumericCast<int64_t>(*counts->added_files_count) : 0;
-	int64_t records = counts && counts->added_rows_count ? NumericCast<int64_t>(*counts->added_rows_count) : 0;
-	snapshot.metrics.AddDataFiles(files, records, added_files_size);
-	IcebergManifestFile file(std::move(path), length, snapshot.snapshot_id, std::move(manifest));
+	auto manifest = written.ToManifest(*snapshot.sequence_number);
+	snapshot.metrics.AddDataFiles(written.added_files_count, written.added_rows_count, written.added_files_size);
+	IcebergManifestFile file(written.manifest_path, written.manifest_length, snapshot.snapshot_id, std::move(manifest));
+	// V3: without a first row id the manifest gets the next ones, and its data files inherit them in order
 	AddExistingManifest(IcebergManifestListEntry(std::move(file)));
 }
 
