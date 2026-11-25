@@ -38,6 +38,8 @@ vector<TableFunctionSet> IcebergFunctions::GetTableFunctions(ExtensionLoader &lo
 	functions.push_back(GetIcebergRollbackToSnapshotFunction());
 	functions.push_back(GetIcebergMoveColumnFunction());
 	functions.push_back(GetIcebergViewMetadataFunction());
+	functions.push_back(GetIcebergCopyToManifestFunction());
+	functions.push_back(GetIcebergWriteManifestListFunction());
 
 	return functions;
 }

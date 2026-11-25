@@ -325,6 +325,19 @@ void IcebergSnapshotMetrics::AddManifestEntries(IcebergManifestContentType conte
 	UpdateTotalMetric(IcebergSnapshotMetricType::TOTAL_RECORDS, added.records, removed.records);
 }
 
+void IcebergSnapshotMetrics::AddDataFiles(int64_t data_files, int64_t records, int64_t files_size) {
+	if (files_size > 0) {
+		AddSizeMetric(IcebergSnapshotMetricType::ADDED_FILES_SIZE, files_size);
+	}
+	UpdateTotalFilesSize(files_size, 0);
+	AddMetric(IcebergSnapshotMetricType::ADDED_DATA_FILES, data_files);
+	AddMetric(IcebergSnapshotMetricType::DELETED_DATA_FILES, 0);
+	UpdateTotalMetric(IcebergSnapshotMetricType::TOTAL_DATA_FILES, data_files, 0);
+	AddMetric(IcebergSnapshotMetricType::ADDED_RECORDS, records);
+	AddMetric(IcebergSnapshotMetricType::DELETED_RECORDS, 0);
+	UpdateTotalMetric(IcebergSnapshotMetricType::TOTAL_RECORDS, records, 0);
+}
+
 void IcebergSnapshotMetrics::RemoveManifestEntry(const IcebergManifestEntry &manifest_entry) {
 	auto &data_file = manifest_entry.data_file;
 	auto content_size = data_file.GetContentSizeInBytes();

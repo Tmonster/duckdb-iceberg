@@ -37,6 +37,8 @@ private:
 	static TableFunctionSet GetIcebergMetadataFunction();
 	static TableFunctionSet GetIcebergLoadTableResponseFunction();
 	static TableFunctionSet GetIcebergViewMetadataFunction();
+	static TableFunctionSet GetIcebergCopyToManifestFunction();
+	static TableFunctionSet GetIcebergWriteManifestListFunction();
 	static TableFunctionSet GetIcebergColumnStatsFunction();
 	static TableFunctionSet GetIcebergPartitionStatsFunction();
 	static TableFunctionSet GetIcebergManifestsFunction();
