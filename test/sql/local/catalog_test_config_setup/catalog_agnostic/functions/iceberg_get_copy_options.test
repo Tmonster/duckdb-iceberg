@@ -1,0 +1,92 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_agnostic/functions/iceberg_get_copy_options.test
+# description: iceberg_get_copy_options tells other catalogs how Iceberg writes a table's data files
+# group: [functions]
+
+require-env CATALOG_TEST_CONFIG_SETUP
+
+include test/sql/init_requires
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.copy_options_plain;
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.copy_options_transforms;
+
+statement ok
+CREATE TABLE my_datalake.default.copy_options_plain (id INTEGER, name VARCHAR);
+
+# an unpartitioned table: every column passes through and is written, with its field id
+query TTTTI
+SELECT format, file_extension, options['field_ids']::VARCHAR, option_types['field_ids'], len(partition_columns)
+FROM iceberg_get_copy_options('my_datalake.default.copy_options_plain');
+----
+parquet	parquet	{'id': 1, 'name': 2}	STRUCT(id BIGINT, "name" BIGINT)	0
+
+query TTTT
+SELECT c.name, c.type, c.expression, c.written
+FROM (SELECT unnest(columns) AS c FROM iceberg_get_copy_options('my_datalake.default.copy_options_plain'));
+----
+id	INTEGER	id	true
+name	VARCHAR	"name"	true
+
+query I
+SELECT data_path LIKE '%/copy_options_plain/data'
+FROM iceberg_get_copy_options('my_datalake.default.copy_options_plain');
+----
+true
+
+# partition transforms are computed columns, routed on but not written; nested columns get nested field ids
+statement ok
+CREATE TABLE my_datalake.default.copy_options_transforms (id INTEGER, ts TIMESTAMP, s STRUCT(a INTEGER, b VARCHAR))
+PARTITIONED BY (bucket(4, id), day(ts));
+
+# (a VARIANT object lists its keys in sorted order)
+query TTT
+SELECT options['field_ids']::VARCHAR, partition_columns, write_partition_columns
+FROM iceberg_get_copy_options('my_datalake.default.copy_options_transforms');
+----
+{'id': 1, 's': {'__duckdb_field_id': 3, 'a': 4, 'b': 5}, 'ts': 2}	[3, 4]	false
+
+query TTTT
+SELECT c.name, c.type, c.expression, c.written
+FROM (SELECT unnest(columns) AS c FROM iceberg_get_copy_options('my_datalake.default.copy_options_transforms'));
+----
+id	INTEGER	id	true
+ts	TIMESTAMP	ts	true
+s	STRUCT(a INTEGER, b VARCHAR)	s	true
+id_bucket_4	INTEGER	iceberg_bucket(4, id)	false
+ts_day	BIGINT	date_diff('day', CAST('1970-01-01'::DATE AS TIMESTAMP), ts)	false
+
+# the expressions use registered functions only, so they evaluate as they are returned
+query II
+SELECT iceberg_bucket(4, 7), date_diff('day', CAST('1970-01-01'::DATE AS TIMESTAMP), TIMESTAMP '1970-01-03 12:00');
+----
+3	2
+
+# temporal transforms of nanosecond timestamps round down to the microsecond
+query T
+SELECT iceberg_timestamp_ns_floor(TIMESTAMP_NS '1969-12-31 23:59:59.999999999');
+----
+1969-12-31 23:59:59.999999
+
+# the path of a metadata.json works as well as a table (in one transaction: vended credentials are scoped to it)
+statement ok
+BEGIN
+
+statement ok
+SET VARIABLE copy_options_metadata = (
+	SELECT metadata_location FROM iceberg_load_table_response('my_datalake.default.copy_options_plain'));
+
+query T
+SELECT options['field_ids']::VARCHAR FROM iceberg_get_copy_options(getvariable('copy_options_metadata'));
+----
+{'id': 1, 'name': 2}
+
+statement ok
+COMMIT
+
+statement ok
+DROP TABLE my_datalake.default.copy_options_plain;
+
+statement ok
+DROP TABLE my_datalake.default.copy_options_transforms;

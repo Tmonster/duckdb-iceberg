@@ -22,6 +22,8 @@
 #include "duckdb/planner/bound_result_modifier.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/sql_identifier.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/common/type_visitor.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
 
@@ -968,6 +970,41 @@ static const idx_t ICEBERG_TABLE_PROPERTY_MAPPING_SIZE =
     sizeof(ICEBERG_TABLE_PROPERTY_MAPPING) / sizeof(IcebergParquetOptionMapping);
 
 } // namespace
+
+string IcebergInsert::ExpressionToSQL(const Expression &expression, const vector<string> &input_names) {
+	switch (expression.GetExpressionClass()) {
+	case ExpressionClass::BOUND_REF: {
+		auto index = expression.Cast<BoundReferenceExpression>().Index();
+		if (index >= input_names.size()) {
+			throw InternalException("Copy expression references input column %d of %d", index, input_names.size());
+		}
+		return SQLIdentifier::ToString(input_names[index]);
+	}
+	case ExpressionClass::BOUND_CONSTANT:
+		return expression.Cast<BoundConstantExpression>().GetValue().ToSQLString();
+	case ExpressionClass::BOUND_FUNCTION: {
+		auto &function = expression.Cast<BoundFunctionExpression>();
+		if (BoundCastExpression::IsCast(expression)) {
+			auto child = ExpressionToSQL(BoundCastExpression::Child(function), input_names);
+			if (BoundCastExpression::SourceType(function).id() == LogicalTypeId::TIMESTAMP_NS &&
+			    BoundCastExpression::TargetType(function).id() == LogicalTypeId::TIMESTAMP) {
+				// temporal transforms read nanosecond timestamps with a custom cast that rounds down
+				// (CastTimestampNsToTimestampFloor), available as a registered function
+				return "iceberg_timestamp_ns_floor(" + child + ")";
+			}
+			return string(BoundCastExpression::IsTryCast(function) ? "TRY_CAST(" : "CAST(") + child + " AS " +
+			       BoundCastExpression::TargetType(function).ToString() + ")";
+		}
+		vector<string> arguments;
+		for (auto &child : function.GetChildren()) {
+			arguments.push_back(ExpressionToSQL(*child, input_names));
+		}
+		return function.Function().GetName().GetIdentifierName() + "(" + StringUtil::Join(arguments, ", ") + ")";
+	}
+	default:
+		throw NotImplementedException("Copy expression %s can not be returned as SQL", expression.ToString());
+	}
+}
 
 IcebergCopyOptions IcebergInsert::GetCopyOptions(ClientContext &context, const IcebergCopyInput &copy_input) {
 	copy_input.table_metadata.VerifyDataFileFormat();

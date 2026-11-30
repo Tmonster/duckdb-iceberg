@@ -9,6 +9,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "function/iceberg_functions.hpp"
+#include "common/iceberg_math.hpp"
+#include "duckdb/common/vector_operations/unary_executor.hpp"
 #include "common/iceberg_decimal.hpp"
 #include "core/expression/iceberg_hash.hpp"
 
@@ -373,6 +375,24 @@ ScalarFunctionSet IcebergFunctions::GetIcebergTruncateFunction() {
 		                               LogicalType(LogicalTypeId::DECIMAL), null_fn, IcebergTruncateDecimalBind));
 	}
 	set.SetFallible();
+	return set;
+}
+
+//! TIMESTAMP_NS -> TIMESTAMP, rounding down to the microsecond: how temporal partition transforms read nanosecond
+//! timestamps (an Iceberg day starts at midnight, also for a value 1ns before it). iceberg_get_copy_options returns
+//! partition expressions that use it.
+static void IcebergTimestampNsFloor(DataChunk &args, ExpressionState &state, Vector &result) {
+	UnaryExecutor::Execute<timestamp_ns_t, timestamp_t>(args.data[0], result, args.size(), [](timestamp_ns_t input) {
+		if (!input.IsFinite()) {
+			return timestamp_t(input.value);
+		}
+		return timestamp_t(IcebergNanosToMicrosFloor(input.value));
+	});
+}
+
+ScalarFunctionSet IcebergFunctions::GetIcebergTimestampNsFloorFunction() {
+	ScalarFunctionSet set("iceberg_timestamp_ns_floor");
+	set.AddFunction(ScalarFunction({LogicalType::TIMESTAMP_NS}, LogicalType::TIMESTAMP, IcebergTimestampNsFloor));
 	return set;
 }
 

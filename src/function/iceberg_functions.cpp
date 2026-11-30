@@ -40,6 +40,7 @@ vector<TableFunctionSet> IcebergFunctions::GetTableFunctions(ExtensionLoader &lo
 	functions.push_back(GetIcebergViewMetadataFunction());
 	functions.push_back(GetIcebergCopyToManifestFunction());
 	functions.push_back(GetIcebergWriteManifestListFunction());
+	functions.push_back(GetIcebergGetCopyOptionsFunction());
 
 	return functions;
 }
@@ -49,6 +50,7 @@ vector<ScalarFunctionSet> IcebergFunctions::GetScalarFunctions() {
 
 	functions.push_back(GetIcebergBucketFunction());
 	functions.push_back(GetIcebergTruncateFunction());
+	functions.push_back(GetIcebergTimestampNsFloorFunction());
 
 	return functions;
 }

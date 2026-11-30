@@ -139,6 +139,9 @@ public:
 	static IcebergCopyToFile &PlanCopyForInsert(ClientContext &context, PhysicalPlanGenerator &planner,
 	                                            IcebergCopyInput &copy_input, optional_ptr<PhysicalOperator> plan);
 	static IcebergCopyOptions GetCopyOptions(ClientContext &context, const IcebergCopyInput &copy_input);
+	//! An expression of the copy options (projection, sort order) as SQL over the columns `input_names` of the
+	//! child plan, using only registered functions: iceberg_get_copy_options returns them to other catalogs
+	static string ExpressionToSQL(const Expression &expression, const vector<string> &input_names);
 
 	static PhysicalOperator &PlanInsert(ClientContext &context, PhysicalPlanGenerator &planner,
 	                                    IcebergTableSchemaVersion &table);

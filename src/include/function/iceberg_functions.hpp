@@ -24,6 +24,8 @@ public:
 private:
 	static ScalarFunctionSet GetIcebergBucketFunction();
 	static ScalarFunctionSet GetIcebergTruncateFunction();
+	static ScalarFunctionSet GetIcebergTimestampNsFloorFunction();
+	static TableFunctionSet GetIcebergGetCopyOptionsFunction();
 
 	static TableFunctionSet GetIcebergScanPlanFunction();
 	static TableFunctionSet GetIcebergScanTasksFunction();
