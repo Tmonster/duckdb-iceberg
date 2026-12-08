@@ -1,0 +1,99 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_agnostic/iceberg_dbgen.test
+# description: iceberg_dbgen writes TPC-H data to Iceberg tables using many small inserts
+# group: [catalog_agnostic]
+
+require-env CATALOG_TEST_CONFIG_SETUP
+
+include test/sql/init_requires
+
+require tpch
+
+statement error
+SELECT * FROM iceberg_dbgen(sf=0.01, inserts=0, catalog='my_datalake', schema='default');
+----
+inserts must be at least 1
+
+statement error
+SELECT * FROM iceberg_dbgen(sf=0.01, inserts=2, catalog='memory', schema='main');
+----
+is not an attached Iceberg catalog
+
+query III
+SELECT * FROM iceberg_dbgen(sf=0.01, inserts=4, catalog='my_datalake', schema='default', suffix='_dbgen', overwrite=true)
+ORDER BY table_name;
+----
+customer_dbgen	1500	4
+lineitem_dbgen	60175	4
+nation_dbgen	25	4
+orders_dbgen	15000	4
+part_dbgen	2000	4
+partsupp_dbgen	8000	4
+region_dbgen	5	4
+supplier_dbgen	100	4
+
+query I
+SELECT count(*) FROM my_datalake.default.lineitem_dbgen;
+----
+60175
+
+# One snapshot per insert; the empty CREATE TABLE AS adds none
+query I
+SELECT count(*) FROM iceberg_snapshots(my_datalake.default.lineitem_dbgen);
+----
+4
+
+# The scratch database is detached afterwards
+query I
+SELECT count(*) FROM duckdb_databases() WHERE database_name LIKE '__iceberg_dbgen_%';
+----
+0
+
+# Data matches a plain dbgen run
+statement ok
+CALL dbgen(sf=0.01);
+
+query I
+SELECT count(*) FROM (
+	SELECT * FROM lineitem EXCEPT ALL SELECT * FROM my_datalake.default.lineitem_dbgen
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+	SELECT * FROM my_datalake.default.lineitem_dbgen EXCEPT ALL SELECT * FROM lineitem
+);
+----
+0
+
+# More inserts than rows skips empty batches
+query III
+SELECT * FROM iceberg_dbgen(sf=0.01, inserts=10, catalog='my_datalake', schema='default', suffix='_dbgen', overwrite=true)
+WHERE table_name = 'region_dbgen';
+----
+region_dbgen	5	5
+
+# sf=0 creates empty tables without any inserts
+query I
+SELECT sum(row_count) + sum(inserts) FROM iceberg_dbgen(sf=0, inserts=3, catalog='my_datalake', schema='default', suffix='_dbgen_empty');
+----
+0
+
+foreach table customer lineitem nation orders part partsupp region supplier
+
+statement ok
+DROP TABLE my_datalake.default.{table}_dbgen_empty;
+
+endloop
+
+statement error
+SELECT * FROM iceberg_dbgen(sf=0.01, inserts=1, catalog='my_datalake', schema='default', suffix='_dbgen');
+----
+already exists
+
+foreach table customer lineitem nation orders part partsupp region supplier
+
+statement ok
+DROP TABLE my_datalake.default.{table}_dbgen;
+
+endloop
