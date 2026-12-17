@@ -18,6 +18,7 @@
 #include "catalog/rest/catalog_entry/table/iceberg_table_schema_version.hpp"
 #include "catalog/rest/catalog_entry/schema/iceberg_schema_entry.hpp"
 #include "core/metadata/partition/iceberg_partition_spec.hpp"
+#include "core/metadata/manifest/iceberg_written_manifest.hpp"
 #include "core/metadata/schema/iceberg_table_schema.hpp"
 #include "execution/operator/iceberg_copy_to_file.hpp"
 
@@ -100,6 +101,8 @@ public:
 	ClientContext &context;
 	mutex lock;
 	vector<IcebergManifestEntry> written_files;
+	//! The manifests iceberg_copy_to_manifest wrote, when it is the input (IcebergInsert::manifest_rows)
+	vector<IcebergWrittenManifest> written_manifests;
 	atomic<idx_t> insert_count;
 	vector<string> produced_paths;
 	//! Finalize interprets these COPY statistics after Sink has registered all output paths for cleanup.
@@ -135,6 +138,9 @@ public:
 	//! When set, this insert is a CTAS whose table is created lazily by this copy operator (its child).
 	//! Sink/Finalize resolve the TableCatalogEntry through it instead of through `table`.
 	optional_ptr<IcebergCopyToFile> ctas_copy_op;
+	//! The input is the rows of iceberg_copy_to_manifest, which wrote the manifest of the data files: an INSERT is
+	//! planned as other catalogs plan it, and the commit only writes the manifest list
+	bool manifest_rows = false;
 
 public:
 	// Source interface

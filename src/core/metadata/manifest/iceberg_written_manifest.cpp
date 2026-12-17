@@ -2,11 +2,16 @@
 
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/types/uuid.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/database.hpp"
 
 #include "common/iceberg_utils.hpp"
 #include "core/metadata/iceberg_table_metadata.hpp"
 #include "core/metadata/manifest/iceberg_manifest.hpp"
+#include "core/metadata/snapshot/iceberg_snapshot.hpp"
+#include "planning/metadata_io/manifest/iceberg_manifest_reader.hpp"
+#include "planning/snapshot/iceberg_snapshot_scan_info.hpp"
 
 namespace duckdb {
 
@@ -129,6 +134,60 @@ IcebergManifest IcebergWrittenManifest::ToManifest(sequence_number_t sequence_nu
 	manifest.counts = counts;
 	manifest.partitions = partitions;
 	return manifest;
+}
+
+namespace {
+
+//! The entries of the manifests this query wrote for Iceberg's own INSERT (IcebergWrittenManifest::KeepEntries)
+class IcebergKeptManifestEntries : public ClientContextState {
+public:
+	static constexpr const char *KEY = "iceberg_kept_manifest_entries";
+
+	void QueryEnd(ClientContext &context) override {
+		lock_guard<mutex> guard(lock);
+		entries.clear();
+	}
+
+	mutex lock;
+	unordered_map<string, vector<IcebergManifestEntry>> entries;
+};
+
+} // namespace
+
+void IcebergWrittenManifest::KeepEntries(ClientContext &context, const string &path,
+                                         vector<IcebergManifestEntry> entries) {
+	auto state = context.GetContext().GetRegisteredState().GetOrCreate<IcebergKeptManifestEntries>(IcebergKeptManifestEntries::KEY);
+	lock_guard<mutex> guard(state->lock);
+	state->entries[path] = std::move(entries);
+}
+
+vector<IcebergManifestEntry> IcebergWrittenManifest::ReadEntries(ClientContext &context,
+                                                                const IcebergTableMetadata &metadata) const {
+	auto state = context.GetContext().GetRegisteredState().Get<IcebergKeptManifestEntries>(IcebergKeptManifestEntries::KEY);
+	if (state) {
+		lock_guard<mutex> guard(state->lock);
+		auto kept = state->entries.find(manifest_path);
+		if (kept != state->entries.end()) {
+			auto result = std::move(kept->second);
+			state->entries.erase(kept);
+			return result;
+		}
+	}
+	// the manifest list entry it gets: the sequence number only matters for inherited fields, which the reader
+	// keeps unset
+	auto sequence_number = IcebergSnapshot::NextSequenceNumber(metadata.last_sequence_number);
+	IcebergManifestFile file(manifest_path, manifest_length, 0, ToManifest(sequence_number));
+	// the reader takes the snapshot it reads manifests of; a table without snapshots gets a placeholder, as the
+	// entries of a single manifest don't depend on it
+	IcebergSnapshot placeholder(metadata.GetCurrentSchemaId(), 0);
+	IcebergSnapshotScanInfo snapshot_info;
+	snapshot_info.snapshot = metadata.GetLatestSnapshot();
+	if (!snapshot_info.snapshot) {
+		snapshot_info.snapshot = &placeholder;
+	}
+	snapshot_info.schema_id = metadata.GetCurrentSchemaId();
+	auto loaded = manifest_file::ManifestReader::ReadManifest(file, metadata, snapshot_info, context);
+	return loaded.TakeManifestEntries();
 }
 
 vector<LogicalType> IcebergWrittenManifest::Types() {

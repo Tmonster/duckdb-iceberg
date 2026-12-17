@@ -14,6 +14,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "duckdb/common/json_document.hpp"
+#include "duckdb/execution/operator/projection/physical_tableinout_function.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/function/table_function.hpp"
 
 #include "common/iceberg_utils.hpp"
@@ -50,6 +52,8 @@ shared_ptr<const IcebergTableMetadata> LoadMetadata(ClientContext &context, Tabl
 struct IcebergManifestFunctionData : public TableFunctionData {
 	string metadata_path;
 	shared_ptr<const IcebergTableMetadata> metadata;
+	//! Planned by Iceberg's own INSERT: keep the manifest's entries for it (IcebergWrittenManifest::KeepEntries)
+	bool keep_entries = false;
 };
 
 //===--------------------------------------------------------------------===//
@@ -115,7 +119,11 @@ OperatorFinalizeResultType CopyToManifestFinal(ExecutionContext &context, TableF
 		output.SetChildCardinality(0);
 		return OperatorFinalizeResultType::FINISHED;
 	}
-	IcebergWrittenManifest::Write(context.client, *bind_data.metadata, entries).Append(output);
+	auto manifest = IcebergWrittenManifest::Write(context.client, *bind_data.metadata, entries);
+	if (bind_data.keep_entries) {
+		IcebergWrittenManifest::KeepEntries(context.client, manifest.manifest_path, std::move(entries));
+	}
+	manifest.Append(output);
 	output.SetChildCardinality(1);
 	return OperatorFinalizeResultType::FINISHED;
 }
@@ -290,6 +298,31 @@ TableFunctionSet IcebergFunctions::GetIcebergCopyToManifestFunction() {
 	TableFunctionSet set("iceberg_copy_to_manifest");
 	set.AddFunction(function);
 	return set;
+}
+
+PhysicalOperator &IcebergFunctions::PlanCopyToManifest(ClientContext &context, PhysicalPlanGenerator &planner,
+                                                       PhysicalOperator &copy, const string &table_name,
+                                                       shared_ptr<const IcebergTableMetadata> metadata) {
+	if (metadata->iceberg_version < 2 || metadata->iceberg_version > 3) {
+		throw InternalException("iceberg_copy_to_manifest planned for a V%d table", metadata->iceberg_version);
+	}
+	auto function = *GetIcebergCopyToManifestFunction().GetFunctionByOffset(0);
+	// the bind data CopyToManifestBind creates, for the transaction's own version of the table
+	auto bind_data = make_uniq<IcebergManifestFunctionData>();
+	bind_data->metadata_path = table_name;
+	bind_data->metadata = std::move(metadata);
+	bind_data->keep_entries = true;
+	auto return_types = IcebergWrittenManifest::Types();
+	vector<ColumnIndex> column_ids;
+	for (idx_t i = 0; i < return_types.size(); i++) {
+		column_ids.emplace_back(i);
+	}
+	BoundTableFunction bound_function(function);
+	auto &in_out = planner.Make<PhysicalTableInOutFunction>(
+	    return_types, std::move(bound_function), cow_ptr<FunctionData>(std::move(bind_data)), std::move(column_ids),
+	    vector<idx_t>(), nullptr, copy.estimated_cardinality, vector<column_t>());
+	in_out.children.push_back(copy);
+	return in_out;
 }
 
 TableFunctionSet IcebergFunctions::GetIcebergWriteManifestListFunction() {

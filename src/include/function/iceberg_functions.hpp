@@ -14,6 +14,9 @@
 
 namespace duckdb {
 class ExtensionLoader;
+class PhysicalOperator;
+class PhysicalPlanGenerator;
+struct IcebergTableMetadata;
 
 class IcebergFunctions {
 public:
@@ -21,6 +24,11 @@ public:
 	static vector<ScalarFunctionSet> GetScalarFunctions();
 	static TableFunctionSet GetIcebergDeletesScanFunction(ClientContext &context);
 	static CopyFunction GetMumblingCopyFunction();
+	//! Plans iceberg_copy_to_manifest on the statistics rows of `copy`, against `metadata`: how Iceberg's own INSERT
+	//! writes its manifest, as other catalogs do by planning the function by name
+	static PhysicalOperator &PlanCopyToManifest(ClientContext &context, PhysicalPlanGenerator &planner,
+	                                            PhysicalOperator &copy, const string &table_name,
+	                                            shared_ptr<const IcebergTableMetadata> metadata);
 
 private:
 	static TableFunctionSet GetReadMumblingFunction();

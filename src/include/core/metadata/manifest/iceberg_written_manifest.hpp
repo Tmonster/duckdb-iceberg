@@ -51,6 +51,13 @@ public:
 
 	//! The manifest as an entry of a manifest list of the snapshot with this sequence number
 	IcebergManifest ToManifest(sequence_number_t sequence_number) const;
+	//! The manifest's entries: the ones this query kept when it wrote the manifest (KeepEntries), or else read back
+	//! from its file. Their inherited fields (snapshot id, sequence numbers, V3 first row ids) are unset, as in the
+	//! entries it was written from
+	vector<IcebergManifestEntry> ReadEntries(ClientContext &context, const IcebergTableMetadata &metadata) const;
+	//! Keeps the entries of the manifest at `path` until ReadEntries takes them or the query ends: Iceberg's own
+	//! INSERT plans iceberg_copy_to_manifest and needs the entries, without reading the manifest it just wrote
+	static void KeepEntries(ClientContext &context, const string &path, vector<IcebergManifestEntry> entries);
 
 	//! The columns of the rows of iceberg_copy_to_manifest / iceberg_write_manifest_list
 	static vector<LogicalType> Types();
