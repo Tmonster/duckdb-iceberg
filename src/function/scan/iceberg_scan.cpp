@@ -27,7 +27,7 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/storage/table/row_group_reorderer.hpp"
-#include "duckdb/common/file_opener.hpp"
+#include "duckdb/main/context.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
@@ -103,13 +103,12 @@ static void IcebergScanSerialize(Serializer &serializer, const optional_ptr<cons
 	}
 	if (!scan_info.serialization_query_id.IsValid() ||
 	    scan_info.serialization_query_id.GetIndex() == MAXIMUM_QUERY_ID || !context.HasActiveTransaction() ||
-	    scan_info.serialization_query_id.GetIndex() != context.ActiveTransaction().active_query.load()) {
+	    scan_info.serialization_query_id.GetIndex() != context.transaction.GetActiveQuery()) {
 		throw NotImplementedException(
 		    "IcebergScan serialization is only supported within the statement that bound the scan");
 	}
 	auto &table_info = table->table_info;
-	auto qualified_name =
-	    QualifiedName(table_info.catalog.GetName(), table_info.schema.name, Identifier(table_info.name));
+	auto qualified_name = table_info.schema.GetQualifiedName(Identifier(table_info.name));
 	serializer.WriteProperty(100, "qualified_name", qualified_name);
 	serializer.WriteProperty(101, "schema_id", scan_info.snapshot_info.schema_id);
 	const bool has_snapshot = scan_info.snapshot_info.snapshot != nullptr;
@@ -137,6 +136,11 @@ static void IcebergScanSerialize(Serializer &serializer, const optional_ptr<cons
 	serializer.WriteProperty(108, "transaction_id", scan_info.serialization_transaction_id);
 	serializer.WriteProperty(109, "query_id", scan_info.serialization_query_id);
 	serializer.WriteProperty(110, "late_materialization", function.late_materialization);
+	const auto &config = file_list.GetScanPlanner().Configuration();
+	serializer.WritePropertyWithDefault<bool>(111, "complete_delete_files", config.complete_delete_files);
+	serializer.WritePropertyWithDefault<bool>(112, "row_ids_required", config.row_ids_required);
+	serializer.WritePropertyWithDefault<bool>(113, "disable_server_side_planning",
+	                                          !config.server_side_planning_enabled);
 }
 
 //! Plan-copying optimizers such as CTE inlining and partitioned execution only fall back to the original, uncopied
@@ -176,11 +180,14 @@ static unique_ptr<FunctionData> IcebergScanDeserialize(Deserializer &deserialize
 	auto transaction_id = deserializer.ReadPropertyWithExplicitDefault<hugeint_t>(108, "transaction_id", hugeint_t(0));
 	auto query_id = deserializer.ReadPropertyWithDefault<optional_idx>(109, "query_id");
 	auto late_materialization = deserializer.ReadPropertyWithDefault<bool>(110, "late_materialization");
+	auto complete_delete_files = deserializer.ReadPropertyWithDefault<bool>(111, "complete_delete_files");
+	auto row_ids_required = deserializer.ReadPropertyWithDefault<bool>(112, "row_ids_required");
+	auto disable_server_side_planning = deserializer.ReadPropertyWithDefault<bool>(113, "disable_server_side_planning");
 
 	// Snapshot/schema IDs do not identify transaction-local writes, credentials, or attachment options.
 	// Reject delayed and cross-connection replay before resolving any table state.
 	if (!context.HasActiveTransaction() || !query_id.IsValid() || query_id.GetIndex() == MAXIMUM_QUERY_ID ||
-	    query_id.GetIndex() != context.ActiveTransaction().active_query.load()) {
+	    query_id.GetIndex() != context.transaction.GetActiveQuery()) {
 		ThrowCannotCopyScan(qualified_name, "serialization is only supported within the statement that bound the scan");
 	}
 	auto catalog = Catalog::GetCatalogEntry(context, qualified_name.Catalog());
@@ -231,10 +238,20 @@ static unique_ptr<FunctionData> IcebergScanDeserialize(Deserializer &deserialize
 	    (snapshot_id && scan_info.snapshot_info.snapshot->snapshot_id != *snapshot_id)) {
 		ThrowCannotCopyScan(qualified_name, "the rebound scan does not match the bound snapshot and schema");
 	}
+	auto &multi_file_data = bind_data->Cast<MultiFileBindData>();
+	auto &file_list = multi_file_data.file_list->Cast<IcebergMultiFileList>();
+	auto &planner = file_list.GetScanPlanner();
+	if (complete_delete_files) {
+		planner.RequireCompleteDeleteFiles();
+	}
+	if (row_ids_required) {
+		planner.RequireRowIds();
+	}
+	if (disable_server_side_planning) {
+		planner.DisableServerSidePlanning();
+	}
 	if (planner_filters.HasFilters()) {
 		// Same replacement MultiFileComplexFilterPushdown performs when pushdown prunes the file list
-		auto &multi_file_data = bind_data->Cast<MultiFileBindData>();
-		auto &file_list = multi_file_data.file_list->Cast<IcebergMultiFileList>();
 		multi_file_data.file_list = file_list.WithPlannerFilters(std::move(planner_filters));
 		MultiFileReader::PruneReaders(multi_file_data, *multi_file_data.file_list);
 	}

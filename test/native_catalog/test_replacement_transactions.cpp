@@ -46,9 +46,10 @@ void CheckRows(Connection &connection, const vector<int32_t> &expected, const st
 
 struct ReplacementTest {
 	explicit ReplacementTest(int version = 2, bool populated = true)
-	    : root(FileSystem::CreateLocal()->JoinPath(FileSystem::GetWorkingDirectory(), "duckdb_unittest_tempdir",
-	                                               "replacement-api-" + UUID::ToString(UUID::GenerateRandomUUID()))),
-	      database(nullptr), connection(database) {
+	    : database(nullptr), root(FileSystem::GetLocal(*database.instance)
+	                                  .JoinPath(FileSystem::GetWorkingDirectory(), "duckdb_unittest_tempdir",
+	                                            "replacement-api-" + UUID::ToString(UUID::GenerateRandomUUID()))),
+	      connection(database) {
 		Query(connection, "CALL iceberg_test_catalog_init('" + root + "')");
 		Query(connection, "ATTACH '' AS lake (TYPE ICEBERG, URI 'http://iceberg-mock.invalid', "
 		                  "AUTHORIZATION_TYPE 'none', ACCESS_DELEGATION_MODE 'none', STAGE_CREATE_TABLES true)");
@@ -66,7 +67,7 @@ struct ReplacementTest {
 
 	~ReplacementTest() {
 		connection.Query("ROLLBACK");
-		FileSystem::CreateLocal()->RemoveDirectory(root);
+		FileSystem::GetLocal(*database.instance).RemoveDirectory(root);
 	}
 
 	IcebergCatalog &Catalog() {
@@ -79,7 +80,7 @@ struct ReplacementTest {
 		auto &table =
 		    duckdb::Catalog::GetEntry(*connection.context, lookup).Cast<IcebergTableSchemaVersion>().table_info;
 		auto &transaction = IcebergTransaction::Get(*connection.context, Catalog());
-		auto &updated_table = transaction.GetOrCreateAlter().GetOrInitializeTable(table);
+		auto &updated_table = transaction.GetOrCreateAlter().GetOrInitializeTable(*connection.context, table);
 		updated_table.GetOrCreateTransactionData(transaction);
 		return updated_table;
 	}
@@ -98,8 +99,8 @@ struct ReplacementTest {
 		IcebergTableSet::ReplaceDefinition(*connection.context, WritableTable(), info->Base());
 	}
 
-	string root;
 	DuckDB database;
+	string root;
 	Connection connection;
 };
 
@@ -318,21 +319,31 @@ TEST_CASE("Replacement and subsequent insertion do not open old manifests", "[ic
 	auto scan = test.connection.Query("SELECT * FROM lake.default.t");
 	REQUIRE(scan->HasError());
 	REQUIRE_THAT(scan->GetError(), Catch::Contains("unavailable-replacement-manifest.avro"));
+	Query(test.connection, "CALL enable_logging('HTTP')");
 	Query(test.connection, "BEGIN");
-	test.Replace();
+	IcebergRestBackend::Get(test.Catalog()).options.purge_requested = true;
 	SECTION("Insert before committing the replacement") {
+		Query(test.connection, "CREATE OR REPLACE TABLE lake.default.t (id INTEGER)");
 		Query(test.connection, "INSERT INTO lake.default.t VALUES (7)");
 		Query(test.connection, "COMMIT");
 	}
 	SECTION("Insert after committing the replacement") {
+		Query(test.connection, "CREATE OR REPLACE TABLE lake.default.t (id INTEGER)");
 		Query(test.connection, "COMMIT");
 		Query(test.connection, "INSERT INTO lake.default.t VALUES (7)");
 	}
+	SECTION("CTAS commits without opening the old manifest list") {
+		Query(test.connection, "CREATE OR REPLACE TABLE lake.default.t AS SELECT 7 id");
+		Query(test.connection, "COMMIT");
+	}
 	REQUIRE(Scalar(test.connection, "SELECT id FROM lake.default.t") == Value::INTEGER(7));
 	REQUIRE(Scalar(test.connection, "SELECT count(*) FROM iceberg_snapshots(lake.default.t)") == Value::BIGINT(2));
+	REQUIRE(Scalar(test.connection, "SELECT count(*) FROM duckdb_logs_parsed('HTTP') WHERE request.type = 'DELETE' "
+	                                "OR (request.type = 'POST' AND request.url LIKE '%/namespaces/default/tables')") ==
+	        Value::BIGINT(0));
 }
 
-TEST_CASE("Snapshotless replacement succeeds and SQL replacement remains unsupported", "[iceberg_replacement]") {
+TEST_CASE("Snapshotless replacement succeeds", "[iceberg_replacement]") {
 	ReplacementTest test(2, false);
 	Query(test.connection, "BEGIN");
 	// Older metadata may omit refs entirely.
@@ -343,10 +354,6 @@ TEST_CASE("Snapshotless replacement succeeds and SQL replacement remains unsuppo
 	Query(test.connection, "INSERT INTO lake.default.t VALUES (7)");
 	REQUIRE(Scalar(test.connection, "SELECT parent_id IS NULL FROM iceberg_snapshots(lake.default.t)") ==
 	        Value::BOOLEAN(true));
-	auto replace = test.connection.Query("CREATE OR REPLACE TABLE lake.default.t (changed VARCHAR)");
-	REQUIRE(replace->HasError());
-	REQUIRE_THAT(replace->GetError(), Catch::Contains("CREATE OR REPLACE not supported"));
-	REQUIRE(Scalar(test.connection, "SELECT id FROM lake.default.t") == Value::INTEGER(7));
 }
 
 TEST_CASE("DELETE keeps its existing retry behavior when replacement leaves no snapshot", "[iceberg_replacement]") {
@@ -500,6 +507,17 @@ TEST_CASE("Replacement definitions replace reset and reuse partitioning and sort
 	CheckRows(test.connection, {8});
 }
 
+TEST_CASE("V1 replacement cannot reuse a partition field ID from a longer historical spec", "[iceberg_replacement]") {
+	ReplacementTest test(2, false);
+	Query(test.connection, "ALTER TABLE lake.default.t SET PARTITIONED BY (id)");
+	Query(test.connection, "ALTER TABLE lake.default.t RESET PARTITIONED BY");
+	Query(test.connection, "BEGIN");
+	// The mock stores v2 tables. Apply v1's positional rules to this history with spec 0 current again.
+	test.WritableTable().GetMetadataMutable().iceberg_version = 1;
+	REQUIRE_THROWS_WITH(test.Define("(id INTEGER) PARTITIONED BY (bucket(4, id))"),
+	                    Catch::Contains("reusing a previously assigned ID"));
+}
+
 TEST_CASE("Replacement definitions merge properties and keep table identity and location", "[iceberg_replacement]") {
 	ReplacementTest test;
 	Query(test.connection, "ALTER TABLE lake.default.t SET ('kept' = 'old', 'overridden' = 'old')");
@@ -566,7 +584,12 @@ TEST_CASE("Replacement definitions protect the field ID watermark even when the 
 	ReplacementTest test;
 	Connection writer(test.database);
 	Query(test.connection, "BEGIN");
-	test.Define("(id INTEGER, replacement VARCHAR)");
+	SECTION("The replacement adds a schema") {
+		test.Define("(id INTEGER, replacement VARCHAR)");
+	}
+	SECTION("The replacement reuses its original schema") {
+		test.Define("(id INTEGER)");
+	}
 	test.Replace();
 	Query(writer, "ALTER TABLE lake.default.t ADD COLUMN concurrent INTEGER");
 	Query(writer, "ALTER TABLE lake.default.t DROP COLUMN concurrent");

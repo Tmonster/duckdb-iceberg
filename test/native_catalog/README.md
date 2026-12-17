@@ -50,6 +50,15 @@ Unlike the Python config, it does not skip unexpected unsupported errors.
 Filters use repository-relative paths so each test runs once and the config's
 relative skip paths also apply on Windows.
 
+To also check the client-side commit used by catalogs without a REST server,
+run the catalog-agnostic suite with `iceberg_verify_client_commit` enabled.
+Every commit is then applied client-side, written to a metadata file, read back,
+and compared to the native catalog's result:
+
+```sh
+make test_mock_native_verify_commit_reldebug
+```
+
 DuckDB's core CI registers `test/sql/local/native_catalog` with
 `test/configs/mock_native.json` as its scoped `TEST_CONFIG`. It includes
 `test/native_catalog/extension_config.cmake` to build the mock and builds Avro
@@ -101,14 +110,22 @@ Delete-index cases compare indexed and exhaustive applicability, cover null/NaN
 and composite partitions, original paths and Puffin offsets, and drive concurrent
 views. A gated filesystem holds a lazy manifest read until an overlapping caller
 has registered, checking atomic publication, retained index ownership, and shared
-I/O/cancellation errors. The delete file cases hold the claiming worker in the open
-of one delete file and check that a waiting worker or an async thread reads the
+I/O/cancellation errors. Further cases hold delete manifest opens until two
+overlap, to check that waiting threads and async threads run a load's read tasks,
+and fail a read on a waiting thread, to check that the error reaches both callers.
+Query interrupts stop queued manifest reads and leave no completed indexes or
+cached manifests. The delete file cases hold the claiming worker in the open of
+one delete file and check that a waiting worker or an async thread reads the
 others, and that a failed read reaches both. The equality-delete view cases require
 equality-delete writes:
 
 ```sh
 ./build/reldebug/test/unittest_iceberg_planning
 ```
+
+`test/sql/local/native_catalog/delete_files_read_tasks.test` combines several delete
+manifests with shared position and equality delete files, checking cold and cached
+reads with and without async threads.
 
 Parsed-manifest cases check shared entry addresses, list-specific inheritance,
 copy-on-write rewrites, key compatibility, eviction, interleaved misses and

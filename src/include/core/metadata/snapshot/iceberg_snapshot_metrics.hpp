@@ -90,6 +90,7 @@ public:
 	//! The metrics of data files added through a manifest written before the snapshot (iceberg_copy_to_manifest)
 	void AddDataFiles(int64_t data_files, int64_t records, int64_t files_size);
 	void RemoveManifestEntry(const IcebergManifestEntry &manifest_entry);
+	void RemoveDeletionVector(int64_t size, int64_t cardinality);
 	bool HasTotalFilesSize() const;
 	void SetTotalFilesSize(int64_t total_files_size);
 	const metrics_map_t &GetMetrics() const;

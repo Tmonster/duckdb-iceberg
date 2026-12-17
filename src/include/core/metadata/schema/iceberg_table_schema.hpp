@@ -36,6 +36,8 @@ public:
 	                                                        optional_ptr<optional_idx> names_offset) const;
 	optional_ptr<IcebergColumnDefinition> GetMutableFromPath(const vector<Identifier> &path,
 	                                                         optional_ptr<optional_idx> names_offset);
+	void VerifyRowLineageRead(const vector<ColumnIndex> &column_ids) const;
+	void VerifyRowLineageWrite(bool writes_row_id, bool writes_sequence_number) const;
 
 	shared_ptr<IcebergTableSchema> Copy() const;
 	shared_ptr<IcebergTableSchema> RemoveColumn(const string &name, optional_idx &column_id) const;
@@ -48,6 +50,8 @@ public:
 	void GetColumnNamesAndTypes(vector<string> &names, vector<LogicalType> &types) const;
 	void GetFieldIdValues(child_list_t<Value> &values) const;
 	Value GetFieldIds() const;
+	//! The highest field id of any (nested) column, 0 if there are none
+	int32_t GetMaxFieldId() const;
 
 private:
 	static void PopulateSourceIdMap(unordered_map<uint64_t, ColumnIndex> &source_to_column_id,

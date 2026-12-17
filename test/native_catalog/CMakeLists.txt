@@ -15,8 +15,9 @@ build_extension_library(
   catalog_router.cpp catalog_transport.cpp)
 
 add_executable(unittest_iceberg_native test_native_catalog.cpp)
-target_include_directories(unittest_iceberg_native
-                           PRIVATE ${CMAKE_SOURCE_DIR}/third_party/catch)
+target_include_directories(
+  unittest_iceberg_native PRIVATE ${CMAKE_SOURCE_DIR}/third_party/catch
+                                  ${CMAKE_SOURCE_DIR}/test/include)
 set_target_properties(
   unittest_iceberg_native PROPERTIES RUNTIME_OUTPUT_DIRECTORY
                                      ${CMAKE_BINARY_DIR}/test)
@@ -77,8 +78,10 @@ duckdb_link_extensions(
   iceberg_mock)
 
 # Drive overlapping LoadTable requests in a fixed order, without timing races.
-add_executable(unittest_iceberg_cache test_load_table_cache.cpp
-                                      test_metadata_reads.cpp)
+add_executable(
+  unittest_iceberg_cache
+  test_load_table_cache.cpp test_metadata_reads.cpp
+  test_parquet_manifest_reader.cpp test_mumbling_bitmap.cpp)
 target_include_directories(
   unittest_iceberg_cache
   PRIVATE ${CMAKE_SOURCE_DIR}/third_party/catch
@@ -97,7 +100,8 @@ duckdb_link_extensions(
   httpfs
   iceberg_mock)
 
-add_executable(unittest_iceberg_planning test_scan_planning.cpp)
+add_executable(unittest_iceberg_planning test_scan_planning.cpp
+                                         test_insert_overwrite_pushdown.cpp)
 target_include_directories(
   unittest_iceberg_planning PRIVATE ${CMAKE_SOURCE_DIR}/third_party/catch
                                     ${CMAKE_CURRENT_LIST_DIR}/../../src/include)

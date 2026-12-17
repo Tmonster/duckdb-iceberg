@@ -11,6 +11,13 @@ struct IcebergTable;
 
 enum class IcebergSnapshotOperationType : uint8_t { APPEND, REPLACE, OVERWRITE, DELETE };
 
+//! Root manifest reference stored in a snapshot. Early writers omitted root-size-in-bytes.
+struct IcebergRootManifestRef {
+	string location;
+	optional<int64_t> size_in_bytes;
+	optional<string> key_id;
+};
+
 //! An Iceberg snapshot https://iceberg.apache.org/spec/#snapshots
 class IcebergSnapshot {
 public:
@@ -19,11 +26,17 @@ public:
 	static int64_t NewSnapshotId();
 	static int64_t NextSequenceNumber(int64_t last_sequence_number);
 	static IcebergSnapshot ParseSnapshot(const rest_api_objects::Snapshot &snapshot, IcebergTableMetadata &metadata);
-	rest_api_objects::Snapshot ToRESTObject() const;
+	//! The snapshot of a new commit, which has to follow the table's current format version
+	rest_api_objects::Snapshot ToRESTObject(const IcebergTableMetadata &table_metadata) const;
+	//! The snapshot as it was committed, for writing a table's metadata file
+	rest_api_objects::Snapshot ToMetadataObject() const;
 
 public:
 	//! Throws if the snapshot doesn't record its schema-id
 	int32_t GetSchemaId() const;
+	bool HasSchemaId() const {
+		return schema_id.has_value();
+	}
 
 private:
 	//! The schema-id is optional, so a snapshot may not record the schema it was written with
@@ -41,6 +54,7 @@ public:
 	string manifest_list;
 	//! V1 snapshots may embed manifest file paths instead of referencing a manifest list.
 	vector<string> manifests;
+	optional<IcebergRootManifestRef> root_manifest;
 	IcebergSnapshotMetrics metrics;
 	//! The snapshot summary as read from the metadata, without 'operation'
 	case_insensitive_map_t<string> summary;

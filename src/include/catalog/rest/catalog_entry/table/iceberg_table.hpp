@@ -1,7 +1,6 @@
 #pragma once
 
 #include "duckdb/catalog/catalog_entry.hpp"
-#include "duckdb/storage/external_file_cache/caching_file_system_wrapper.hpp"
 
 #include "catalog/rest/catalog_entry/table/iceberg_table_schema_version.hpp"
 #include "catalog/rest/api/catalog_api.hpp"
@@ -37,21 +36,23 @@ public:
 	                                                  const string &name);
 
 public:
-	void LoadCredentials(ClientContext &context) const;
-	void LoadCredentials(ClientContext &context, IRCAPITableCredentials table_credentials) const;
+	//! Resolve credential options in context and register the secrets in destination (defaults to context).
+	void LoadCredentials(ClientContext &context, optional_ptr<ClientContext> destination = nullptr) const;
+	void LoadCredentials(ClientContext &context, IRCAPITableCredentials table_credentials,
+	                     optional_ptr<ClientContext> destination = nullptr) const;
 	optional_ptr<CatalogEntry> GetLatestSchema();
 	idx_t GetIcebergVersion() const;
 	optional_ptr<CatalogEntry> GetSchemaVersion(optional_ptr<BoundAtClause> at);
 	optional_ptr<CatalogEntry> CreateSchemaVersion(const IcebergTableSchema &table_schema);
 	idx_t GetMaxSchemaId();
 	idx_t GetNextPartitionSpecId();
-	idx_t GetNextPartitionFieldId();
+	idx_t GetNextPartitionFieldId() const;
 	idx_t GetNextSortOrderId();
 	optional<int64_t> GetExistingSpecId(IcebergPartitionSpec &spec);
 	optional<int64_t> GetExistingSortOrderId(IcebergSortOrder &sort_order);
 	void SetPartitionedBy(IcebergTransaction &transaction, const vector<unique_ptr<ParsedExpression>> &partition_keys,
 	                      const IcebergTableSchema &schema);
-	void SetSortedBy(IcebergTransaction &transaction, const vector<OrderByNode> &orders,
+	void SetSortedBy(ClientContext &context, IcebergTransaction &transaction, const vector<OrderByNode> &orders,
 	                 const IcebergTableSchema &schema, bool first_sort_spec = false);
 	//! Build an IcebergPartitionSpec from parsed PARTITIONED BY expressions and a schema.
 	static IcebergPartitionSpec BuildPartitionSpec(const vector<unique_ptr<ParsedExpression>> &partition_keys,
@@ -71,20 +72,18 @@ public:
 	const string &BaseFilePath() const;
 	//! Verify if the catalog asks for unsupported read side encryption
 	void VerifyReadEncryptionSupported() const;
-	//! Verify if the catalog asks for unsupported write side encryption
-	void VerifyWriteEncryptionSupported() const;
+	//! Check the table format and catalog encryption requirements before writing files.
+	void VerifyWriteSupported(int32_t max_version = MAX_ICEBERG_WRITE_VERSION) const;
 	bool IsRenamed() const;
 
 	IcebergTransactionData &GetOrCreateTransactionData(IcebergTransaction &transaction);
 
-	static string GetTableKey(const IcebergCatalog &catalog, const vector<string> &namespace_items,
-	                          const string &table_name);
-	string GetTableKey() const;
+	IcebergEntryId GetEntryId() const;
 	IcebergTableMetadata CreateMetadataFromLog(ClientContext &context, timestamp_ms_t transaction_start_ms,
 	                                           timestamp_ms_t metadata_cutoff_ms) const;
 	// With metadata-log enabled, reconstruct table state at transaction start plus the clock-skew allowance.
 	// Otherwise pin and copy the complete catalog state that was resolved for this transaction.
-	IcebergTable Copy(IcebergTransaction &iceberg_transaction) const;
+	IcebergTable Copy(ClientContext &context) const;
 	// This copy is used for deletes, where we don't care about valid table state
 	IcebergTable Copy() const;
 	void InitSchemaVersions();
@@ -92,8 +91,10 @@ public:
 	bool HasTransactionUpdates() const;
 	//! Initialize from a generation the catalog backend loaded (for REST, preferring the authoritative metadata file
 	//! referenced by 'metadata-location' over the metadata embedded in the catalog response).
-	void InitializeFromCatalogResponse(ClientContext &context, shared_ptr<const IcebergLoadedTable> load_table_result);
+	void InitializeFromCatalogResponse(ClientContext &context, shared_ptr<const IcebergLoadedTable> load_table_result,
+	                                   optional_ptr<IcebergTableLoad> load = nullptr);
 	void RefreshFromCatalog(ClientContext &context);
+	void InvalidateCachedTable(bool dropped) const;
 
 	const IcebergTableMetadata &GetMetadata() const;
 	shared_ptr<const IcebergTableMetadata> GetMetadataOwner() const;
@@ -115,8 +116,6 @@ public:
 	shared_ptr<const IcebergLoadedTable> initialization_source;
 
 private:
-	void ApplyRefreshResult(ClientContext &context, IcebergCatalogResult<shared_ptr<const IcebergLoadedTable>> result,
-	                        IcebergTableLoad &load);
 	void SetLoadTableResult(shared_ptr<const IcebergLoadedTable> load_table_result);
 	vector<string> GetS3EncryptionTypes() const;
 	shared_ptr<const IcebergTableMetadata> table_metadata;

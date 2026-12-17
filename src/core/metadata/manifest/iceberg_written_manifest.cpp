@@ -61,6 +61,11 @@ ManifestPartitions PartitionsFromValue(const Value &value) {
 	return result;
 }
 
+//! V4 writes its metadata files as Parquet, earlier versions as Avro
+const char *MetadataCopyFormat(const IcebergTableMetadata &metadata) {
+	return metadata.iceberg_version >= 4 ? "parquet" : "avro";
+}
+
 } // namespace
 
 string IcebergManifestWrites::NewManifestPath(ClientContext &context, const IcebergTableMetadata &metadata) {
@@ -71,15 +76,15 @@ string IcebergManifestWrites::NewManifestPath(ClientContext &context, const Iceb
 int64_t IcebergManifestWrites::WriteManifest(ClientContext &context, const IcebergTableMetadata &metadata,
                                              const IcebergManifestMetadata &manifest_metadata,
                                              const vector<IcebergManifestEntry> &entries, const string &path) {
-	auto &avro_copy = IcebergUtils::GetCopyFunction(context, "avro").function;
-	return NumericCast<int64_t>(manifest_file::WriteToFile(metadata, manifest_metadata, entries, path, avro_copy,
+	auto &copy = IcebergUtils::GetCopyFunction(context, MetadataCopyFormat(metadata)).function;
+	return NumericCast<int64_t>(manifest_file::WriteToFile(metadata, manifest_metadata, entries, path, copy,
 	                                                       DatabaseInstance::GetDatabase(context), context));
 }
 
 void IcebergManifestWrites::WriteManifestList(ClientContext &context, const IcebergTableMetadata &metadata,
                                               const IcebergManifestList &manifest_list) {
-	auto &avro_copy = IcebergUtils::GetCopyFunction(context, "avro").function;
-	manifest_list::WriteToFile(metadata, manifest_list, avro_copy, DatabaseInstance::GetDatabase(context), context);
+	auto &copy = IcebergUtils::GetCopyFunction(context, MetadataCopyFormat(metadata)).function;
+	manifest_list::WriteToFile(metadata, manifest_list, copy, DatabaseInstance::GetDatabase(context), context);
 }
 
 IcebergWrittenManifest IcebergWrittenManifest::Write(ClientContext &context, const IcebergTableMetadata &metadata,
@@ -87,14 +92,16 @@ IcebergWrittenManifest IcebergWrittenManifest::Write(ClientContext &context, con
 	if (entries.empty()) {
 		throw InternalException("Cannot write an empty Iceberg manifest");
 	}
-	if (metadata.iceberg_version < 2) {
-		// V1 manifest entries must name their snapshot: they can't be written before it
+	if (metadata.iceberg_version < 2 || metadata.iceberg_version > 3) {
+		// V1 manifest entries must name their snapshot: they can't be written before it. V4 snapshots have a root
+		// manifest instead of a manifest list, which the functions don't write yet
 		throw NotImplementedException("Writing a manifest before its snapshot for a V%d table",
 		                              metadata.iceberg_version);
 	}
 	auto manifest_metadata = IcebergManifestMetadata::FromTableMetadata(metadata, IcebergManifestContentType::DATA);
 	// the sequence number and first row id are assigned by the manifest list entry, the entries inherit them
-	auto manifest = IcebergManifest::CreateFromEntries(0, metadata, manifest_metadata, entries, optional<int64_t>());
+	auto manifest =
+	    IcebergManifest::CreateFromEntries(context, 0, metadata, manifest_metadata, entries, optional<int64_t>());
 	IcebergWrittenManifest result;
 	result.manifest_path = IcebergManifestWrites::NewManifestPath(context, metadata);
 	result.manifest_length =

@@ -31,6 +31,7 @@ struct IcebergAttachInput;
 //! the base URL and prefix, the endpoints and properties the server advertised in /v1/config, and the LoadTable
 //! responses it returned (the MAX_TABLE_STALENESS cache and their ETags).
 class IcebergRestBackend : public IcebergCatalogBackend,
+                           public IcebergTableCache,
                            public IcebergCredentialVending,
                            public IcebergServerScanPlanning {
 public:
@@ -61,14 +62,13 @@ public:
 	IcebergCatalogResult<case_insensitive_map_t<string>> LoadNamespaceProperties(ClientContext &context,
 	                                                                             const IcebergNamespace &ns) override;
 
-	string GetEntryKey(const IcebergNamespace &ns, const string &name) const override;
 	IcebergCatalogResult<vector<IcebergListedEntry>> ListEntries(ClientContext &context, const IcebergNamespace &ns,
 	                                                             IcebergEntryKind kind) override;
-	shared_ptr<const IcebergLoadedTable> GetCachedTable(ClientContext &context, const string &table_key) override;
-	unique_ptr<IcebergTableLoad> CreateTableLoad(ClientContext &context, IcebergEntryId id,
-	                                             const string &table_key) override;
-	void OnTableCreated(const string &table_key, shared_ptr<const IcebergLoadedTable> table) override;
-	void OnTableChanged(const string &table_key, optional_ptr<const IcebergLoadedTable> table, bool dropped) override;
+	IcebergCatalogResult<shared_ptr<const IcebergLoadedTable>> LoadTable(ClientContext &context,
+	                                                                     const IcebergEntryId &id) override;
+	optional_ptr<IcebergTableCache> GetTableCache() override {
+		return this;
+	}
 	IcebergCatalogResult<shared_ptr<const IcebergLoadedView>> LoadView(ClientContext &context,
 	                                                                   const IcebergEntryId &id) override;
 	const case_insensitive_map_t<string> &GetCatalogProperties() const override {
@@ -76,6 +76,7 @@ public:
 	}
 
 	IcebergCreatedTable CreateTable(ClientContext &context, const IcebergEntryId &id, IcebergNewTable &table) override;
+	void ValidateCommit(const IcebergCommitChanges &changes, optional<IcebergCatalogChange> addition) const override;
 	void Commit(ClientContext &context, IcebergCommitPlan &plan) override;
 	void Abort(ClientContext &context, IcebergCommitPlan &plan) override;
 
@@ -85,6 +86,16 @@ public:
 	optional_ptr<IcebergServerScanPlanning> GetServerScanPlanning() override {
 		return this;
 	}
+
+	//===--------------------------------------------------------------------===//
+	// IcebergTableCache
+	//===--------------------------------------------------------------------===//
+	shared_ptr<const IcebergLoadedTable> GetCachedTable(ClientContext &context,
+	                                                    const IcebergEntryId &table_id) override;
+	unique_ptr<IcebergTableLoad> PrepareLoad(IcebergEntryId id) override;
+	void OnTableCreated(const IcebergEntryId &table_id, shared_ptr<const IcebergLoadedTable> table) override;
+	void OnTableChanged(const IcebergEntryId &table_id, optional_ptr<const IcebergLoadedTable> table,
+	                    bool dropped) override;
 
 	//===--------------------------------------------------------------------===//
 	// IcebergCredentialVending
@@ -127,6 +138,7 @@ public:
 	void ParsePrefix();
 	void Configure(ClientContext &context, const rest_api_objects::CatalogConfig &config);
 	IRCEndpointBuilder GetBaseUrl() const;
+	bool CanUseMultiTableCommit(const IcebergCommitChanges &changes) const;
 	const Identifier &GetName() const {
 		return catalog_name;
 	}

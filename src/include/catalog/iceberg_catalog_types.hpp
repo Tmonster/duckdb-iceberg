@@ -20,8 +20,9 @@
 #include "core/metadata/partition/iceberg_partition_spec.hpp"
 #include "core/metadata/schema/iceberg_table_schema.hpp"
 #include "core/metadata/sort/iceberg_sort_order.hpp"
-#include "rest_catalog/objects/commit_table_request.hpp"
 #include "rest_catalog/objects/table_metadata.hpp"
+#include "rest_catalog/objects/table_requirement.hpp"
+#include "rest_catalog/objects/table_update.hpp"
 #include "rest_catalog/objects/view_metadata.hpp"
 
 //! The types a catalog backend exchanges with the rest of the extension. They name catalog concepts (namespaces,
@@ -46,6 +47,10 @@ public:
 	}
 
 public:
+	//! Delimiter between namespace levels in a DuckDB schema name.
+	static constexpr char DELIMITER[] = ".";
+
+public:
 	//! Splits a DuckDB schema name into its levels at every '.'
 	static IcebergNamespace Parse(const string &schema_name);
 	//! The levels joined with '.', as in DuckDB schema names
@@ -62,8 +67,21 @@ public:
 	}
 
 public:
+	bool operator==(const IcebergEntryId &other) const {
+		return ns.levels == other.ns.levels && name == other.name;
+	}
+	bool operator!=(const IcebergEntryId &other) const {
+		return !(*this == other);
+	}
+	//! Qualified name for diagnostics. Identity uses the individual components.
+	string ToString() const;
+
 	IcebergNamespace ns;
 	string name;
+};
+
+struct IcebergEntryIdHash {
+	size_t operator()(const IcebergEntryId &id) const;
 };
 
 //! An entry reported by a listing
@@ -159,10 +177,13 @@ public:
 public:
 	//! The table metadata of this generation, as the catalog returned it
 	virtual const rest_api_objects::TableMetadata &GetSpecMetadata() const = 0;
+	//! The location of the metadata file of this generation, if the catalog returned one
+	virtual optional<string> GetMetadataLocation() const = 0;
 	//! The parsed table metadata of this generation. Parsed at most once, and shared by every table that is
-	//! initialized from this generation
-	virtual shared_ptr<const IcebergTableMetadata> GetMetadata(ClientContext &context,
-	                                                           const IcebergTable &table) const = 0;
+	//! initialized from this generation. Without 'allow_fallback', a metadata file that can't be read is an error
+	//! even if the backend could fall back to other metadata (e.g. the metadata embedded in a catalog response)
+	virtual shared_ptr<const IcebergTableMetadata> GetMetadata(ClientContext &context, const IcebergTable &table,
+	                                                           bool allow_fallback = true) const = 0;
 	const IcebergTableAccess &GetAccess() const {
 		return access;
 	}
@@ -197,15 +218,38 @@ public:
 	//! and the (thread-safe) backend
 	virtual IcebergCatalogResult<shared_ptr<const IcebergLoadedTable>> Execute(ClientContext &context) = 0;
 	//! Called on the creating thread after Execute succeeded: offers 'table' as the shared generation of the table.
-	//! Returns whether it is, i.e. whether a later change of the table must invalidate it
-	virtual bool Publish(shared_ptr<const IcebergLoadedTable> table);
+	//! Returns the generation to invalidate on a later write, or nullptr if it was not cached.
+	virtual shared_ptr<const IcebergLoadedTable> Publish(shared_ptr<const IcebergLoadedTable> table);
 
 public:
 	const IcebergEntryId id;
 };
 
 //! The spec's change of one table: its identifier, requirements and updates
-using IcebergTableChange = rest_api_objects::CommitTableRequest;
+struct IcebergTableChange {
+	explicit IcebergTableChange(IcebergEntryId id) : id(std::move(id)) {
+	}
+
+	IcebergEntryId id;
+	vector<rest_api_objects::TableRequirement> requirements;
+	vector<rest_api_objects::TableUpdate> updates;
+};
+
+enum class IcebergTableChangeKind : uint8_t { NONE, UPDATE, DROP, RENAME };
+enum class IcebergCatalogChange : uint8_t { UPDATE_TABLE, DROP_TABLE, RENAME_TABLE, NAMESPACE, VIEW };
+
+//! What is pending before a statement adds a change, or when the transaction commits.
+struct IcebergCommitChanges {
+	IcebergTableChangeKind table_change = IcebergTableChangeKind::NONE;
+	idx_t updated_tables = 0;
+	bool has_assert_create = false;
+	idx_t namespace_changes = 0;
+	idx_t view_changes = 0;
+
+	bool Empty() const {
+		return table_change == IcebergTableChangeKind::NONE && namespace_changes == 0 && view_changes == 0;
+	}
+};
 
 //! A table to create; everything DuckDB decides about it
 struct IcebergNewTable {

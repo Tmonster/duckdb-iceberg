@@ -5,7 +5,7 @@
 #include "duckdb/common/types/timestamp.hpp"
 
 #include "catalog/rest/catalog_entry/table/iceberg_table.hpp"
-#include "catalog/rest/api/catalog_api.hpp"
+#include "catalog/rest/catalog_entry/schema/iceberg_schema_entry.hpp"
 #include "catalog/rest/iceberg_catalog.hpp"
 #include "catalog/rest/transaction/iceberg_transaction.hpp"
 #include "catalog/rest/transaction/iceberg_transaction_data.hpp"
@@ -24,17 +24,18 @@ vector<LogicalType> ExpireSnapshotsResultTypes() {
 
 IcebergTable &LoadTransactionVisibleTable(ClientContext &context, const QualifiedName &table_name,
                                           IcebergCatalog &catalog, IcebergTransaction &transaction) {
-	auto namespace_items = IRCAPI::ParseSchemaName(table_name.Schema().GetIdentifierName());
-	auto table_key = IcebergTable::GetTableKey(catalog, namespace_items, table_name.Name().GetIdentifierName());
-	auto transaction_state = transaction.GetLatestTableState(table_key);
+	auto &schema = LoadIcebergSchema(context, table_name, EXPIRE_SNAPSHOTS_NAME);
+	auto table_id = schema.GetEntryId(table_name.Name().GetIdentifierName());
+	auto transaction_state = transaction.GetLatestTableState(table_id);
 	if (!transaction_state) {
 		//! The first expiration access bypasses MAX_TABLE_STALENESS. Pin that
 		//! result even for a no-op so later calls do not mix in catalog state.
-		auto catalog_table = ReloadIcebergTableShared(context, table_name, EXPIRE_SNAPSHOTS_NAME, true);
+		auto catalog_table = IcebergTable::CreatePlaceholder(catalog, schema, table_id.name);
+		catalog_table->RefreshFromCatalog(context);
 		transaction_state = transaction.SetCatalogTableState(std::move(catalog_table));
 		//! Materialize the transaction-visible copy before planning. This honors
 		//! metadata-log time travel and guarantees staging reuses the same object.
-		transaction_state->GetOrCreateTransactionInfo(transaction);
+		transaction_state->GetOrCreateTransactionInfo(context);
 		transaction_state->MarkExpirationMetadataInitialized();
 	}
 	if (!transaction_state->IsAlive()) {
@@ -90,6 +91,7 @@ ExpireSnapshotsPlan ExecuteSnapshotExpiration(ClientContext &context, const Expi
 	unique_lock<mutex> guard(transaction.table_update_lock);
 	//! Planning and staging must use the same transaction-visible table state.
 	auto &visible_table = LoadTransactionVisibleTable(context, input.table_name, catalog, transaction);
+	visible_table.GetMetadata().RequireWritableVersion();
 	if (visible_table.transaction_data) {
 		visible_table.transaction_data->VerifySnapshotExpirationAllowed();
 	}
@@ -101,9 +103,9 @@ ExpireSnapshotsPlan ExecuteSnapshotExpiration(ClientContext &context, const Expi
 		return plan;
 	}
 
-	ApplyTableUpdate(guard, visible_table, transaction, [&](IcebergTable &table) {
+	ApplyTableUpdate(context, guard, visible_table, transaction, [&](IcebergTable &table) {
 		auto &transaction_data = table.GetOrCreateTransactionData(transaction);
-		transaction_data.TableRemoveSnapshots(plan.to_expire);
+		transaction_data.TableRemoveSnapshots(plan.to_expire, input.clean_expired_files);
 		//! Mirror the staged update so another call in this transaction replans
 		//! from the remaining snapshots.
 		ApplyExpirationToTransactionMetadata(table.GetMetadataMutable(), plan.to_expire);

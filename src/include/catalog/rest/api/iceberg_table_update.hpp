@@ -2,7 +2,7 @@
 
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "rest_catalog/objects/list.hpp"
+#include "catalog/iceberg_catalog_types.hpp"
 #include "core/metadata/manifest/iceberg_manifest_list.hpp"
 #include "core/metadata/snapshot/iceberg_row_id_allocator.hpp"
 
@@ -45,7 +45,7 @@ private:
 	unique_ptr<IcebergTableMetadata> format_metadata;
 
 public:
-	IcebergCommitState(const IcebergTable &table_info, ClientContext &context);
+	IcebergCommitState(const IcebergTable &table_info, ClientContext &context, vector<string> &created_metadata_files);
 	~IcebergCommitState();
 	void LoadExistingManifests(DatabaseInstance &db, vector<IcebergManifestListEntry> &&existing_manifests);
 	const IcebergTableMetadata &GetTableMetadata() const;
@@ -55,15 +55,15 @@ public:
 	IcebergSnapshotWriter
 	CreateSnapshotWriter(int32_t schema_id, IcebergSnapshotOperationType operation,
 	                     optional_ptr<const VersionedIcebergManifestDeletes> manifest_deletes = nullptr);
-	//! Adopt the written snapshot and its manifests together with the REST update that publishes it.
+	//! Adopt the written snapshot and its manifests together with the metadata update that publishes it.
 	void AddWrittenSnapshot(IcebergWrittenSnapshot written);
 
 public:
 	const IcebergTable &table_info;
 	ClientContext &context;
-	vector<string> created_metadata_files;
+	vector<string> &created_metadata_files;
 
-	rest_api_objects::CommitTableRequest table_change;
+	IcebergTableChange table_change;
 
 private:
 	int64_t ReconstructTotalFilesSize(int32_t schema_id);

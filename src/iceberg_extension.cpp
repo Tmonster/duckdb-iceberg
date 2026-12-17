@@ -1,5 +1,8 @@
 #include "iceberg_extension.hpp"
+#include "catalog/metastore/iceberg_metastore_backend.hpp"
+#include "catalog/rest/iceberg_client_commit_verifier.hpp"
 #include "catalog/rest/iceberg_rest_backend.hpp"
+#include "execution/operator/iceberg_insert_overwrite.hpp"
 #include "execution/operator/iceberg_written_files.hpp"
 
 #include "duckdb/main/secret/secret_manager.hpp"
@@ -33,18 +36,27 @@
 #include "function/copy/iceberg_copy_function.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 #include "planning/iceberg_planner.hpp"
+#include "grammar/iceberg_insert_overwrite_grammar.hpp"
 
 namespace duckdb {
 
 static void SetDefaultFormatVersion(ClientContext &context, SetScope scope, Value &parameter) {
 	auto version = parameter.GetValue<uint64_t>();
 	if (version == 1) {
-		throw NotImplementedException("Writing Iceberg tables with format-version 1 is not supported, use 2 or 3");
+		throw NotImplementedException("Writing Iceberg tables with format-version 1 is not supported, use 2, 3 or 4");
 	}
-	if (version < 2 || version > 3) {
-		throw InvalidConfigurationException("'%s' must be 2 or 3, got %llu", DEFAULT_FORMAT_VERSION_CONFIG_VARIABLE,
+	if (version < 2 || version > MAX_ICEBERG_APPEND_VERSION) {
+		throw InvalidConfigurationException("'%s' must be 2, 3 or 4, got %llu", DEFAULT_FORMAT_VERSION_CONFIG_VARIABLE,
 		                                    version);
 	}
+}
+
+static void SetPartitionOverwriteMode(ClientContext &context, SetScope scope, Value &parameter) {
+	if (parameter.IsNull()) {
+		throw InvalidConfigurationException("'%s' must be 'static' or 'dynamic', got NULL",
+		                                    PARTITION_OVERWRITE_MODE_CONFIG_VARIABLE);
+	}
+	IcebergInsertOverwrite::ParseMode(parameter.GetValue<string>());
 }
 
 static void SetMetadataLogClockSkew(ClientContext &context, SetScope scope, Value &parameter) {
@@ -119,16 +131,26 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	config.AddExtensionOption(
 	    SKIP_PUFFIN_VERIFICATION_CONFIG_VARIABLE,
-	    "Skip structural Puffin verification for deletion-vector files. This unsafe compatibility option permits "
-	    "reading invalid bare-blob files written by DuckDB Iceberg 1.5.3.",
-	    LogicalType::BOOLEAN, Value::BOOLEAN(false), nullptr, SetScope::GLOBAL);
+	    "When true (default), trust the deletion-vector offset and length recorded in the manifest and skip "
+	    "structural Puffin footer verification. Set to false to require a valid Puffin footer; this rejects "
+	    "Delta deletion-vector files referenced by UniForm and legacy DuckDB bare-blob files.",
+	    LogicalType::BOOLEAN, Value::BOOLEAN(DEFAULT_SKIP_PUFFIN_VERIFICATION), nullptr, SetScope::GLOBAL);
+	config.AddExtensionOption(IcebergClientCommitVerifier::SETTING_NAME,
+	                          "DEBUG SETTING: also apply every table commit sent to a REST catalog client-side, and "
+	                          "verify that the result matches the table metadata the catalog produced",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	config.AddExtensionOption(
+	    IcebergMetastoreBackend::FAULT_SETTING,
+	    "DEBUG SETTING: in metastore catalogs (e.g. SQL), fail after a successful change with a "
+	    "lost response ('lose_response'), and also fail checking what was applied ('unreachable')",
+	    LogicalType::VARCHAR, Value());
 	config.AddExtensionOption("iceberg_test_force_token_expiry",
 	                          "DEBUG SETTING: force OAuth2 token expiry for testing automatic refresh",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	config.AddExtensionOption(
 	    DEFAULT_FORMAT_VERSION_CONFIG_VARIABLE,
 	    "The Iceberg format version used when creating a new table without an explicit 'format-version' property. "
-	    "Valid values are 2 and 3.",
+	    "Valid values are 2, 3 and 4.",
 	    LogicalType::UBIGINT, Value::UBIGINT(DEFAULT_ICEBERG_FORMAT_VERSION), SetDefaultFormatVersion);
 	config.AddExtensionOption(
 	    "iceberg_use_metadata_log",
@@ -142,6 +164,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    LogicalType::BIGINT, Value::BIGINT(DEFAULT_METADATA_LOG_CLOCK_SKEW_MS), SetMetadataLogClockSkew,
 	    SetScope::GLOBAL);
 	config.AddExtensionOption(
+	    ROOT_MANIFEST_MAX_INLINED_DATA_FILES,
+	    "Maximum number of live data files to inline in a V4 root manifest on append. Set to 0 to write all data "
+	    "files to leaf manifests.",
+	    LogicalType::UBIGINT, Value::UBIGINT(DEFAULT_ROOT_MANIFEST_MAX_INLINED_DATA_FILES));
+	config.AddExtensionOption(
 	    MAX_RESERVED_MANIFEST_ENTRIES_CONFIG_VARIABLE,
 	    "The maximum number of manifest entries the manifest-list file counts may reserve up front for a single "
 	    "manifest. Scanning a manifest that declares more entries fails; the setting can be raised up to 100000000.",
@@ -151,6 +178,12 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    "Add the data files each Iceberg write stages to the temporary table "
 	    "iceberg_written_files, with their operation and written_at time, in the write's transaction",
 	    LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	config.AddExtensionOption(
+	    PARTITION_OVERWRITE_MODE_CONFIG_VARIABLE,
+	    "Which rows INSERT OVERWRITE replaces in an Iceberg table: 'static' replaces the rows that match the static "
+	    "values of its PARTITION clause, every row when there are none; 'dynamic' replaces the partitions that "
+	    "receive rows",
+	    LogicalType::VARCHAR, Value("static"), SetPartitionOverwriteMode);
 	config.AddExtensionOption(ENABLE_MANIFEST_CACHE_CONFIG_VARIABLE,
 	                          "Cache immutable parsed Iceberg manifests and delete candidate indexes",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
@@ -209,6 +242,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	// Iceberg COPY Function
 	loader.RegisterFunction(IcebergCopyFunction::Create());
+	loader.RegisterFunction(IcebergFunctions::GetMumblingCopyFunction());
 
 	SecretType secret_type;
 	secret_type.name = "iceberg";
@@ -226,6 +260,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	log_manager.RegisterLogType(make_uniq<IcebergDataFileWrittenLogType>());
 	StorageExtension::Register(config, "iceberg", make_shared_ptr<IRCStorageExtension>());
 	PlannerExtension::Register(config, IcebergPlanner::Create());
+	RegisterIcebergInsertOverwrite(instance);
 }
 
 void IcebergExtension::Load(ExtensionLoader &loader) {

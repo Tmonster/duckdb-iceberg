@@ -3,16 +3,30 @@
 #include "common/iceberg_utils.hpp"
 #include "core/metadata/iceberg_table_metadata.hpp"
 #include "core/metadata/manifest/iceberg_manifest_list.hpp"
+#include "core/metadata/manifest/iceberg_root_manifest.hpp"
 #include "duckdb/common/exception/http_exception.hpp"
 #include "duckdb/common/open_file_info.hpp"
+#include "duckdb/common/types/uuid.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
-#include "duckdb/storage/external_file_cache/caching_file_system_wrapper.hpp"
 #include "http/httpfs_client.hpp"
+#include "planning/metadata_io/parquet/parquet_manifest_reader.hpp"
+
+#include <type_traits>
 
 using namespace duckdb;
 
 namespace {
+
+using RootEntry = decltype(IcebergRootManifest::entries)::value_type;
+static_assert(std::is_constructible_v<RootEntry, IcebergTrackedDataFile> &&
+                  std::is_constructible_v<RootEntry, IcebergDataManifestRef> &&
+                  std::is_constructible_v<RootEntry, IcebergDeleteManifestRef>,
+              "A root manifest can mix data files, data manifests and delete manifests");
+static_assert(std::is_same_v<decltype(IcebergLeafManifest::entries)::value_type, IcebergTrackedDataFile>,
+              "A leaf manifest can only contain data files");
+static_assert(!std::is_assignable_v<decltype(IcebergDeleteManifestRef::target) &, IcebergLeafManifestRef>,
+              "A Parquet leaf cannot be the target of a delete manifest reference");
 
 static constexpr const char *ORIGIN = "http://iceberg-metadata.invalid";
 
@@ -88,8 +102,8 @@ private:
 		auto response = make_uniq<HTTPResponse>(status);
 		response->url = info.url;
 		response->body = entry == state->files.end() ? "missing metadata" : entry->second;
-		response->headers.Insert("ETag", "\"metadata\"");
-		response->headers.Insert("Last-Modified", "Sun, 15 Nov 2026 00:00:00 GMT");
+		response->headers.InsertIfAbsent("ETag", "\"metadata\"");
+		response->headers.InsertIfAbsent("Last-Modified", "Sun, 15 Nov 2026 00:00:00 GMT");
 		if (status == HTTPStatusCode::OK_200 && info.headers.HasHeader("Range")) {
 			auto range = info.headers.GetHeaderValue("Range");
 			REQUIRE(StringUtil::StartsWith(range, "bytes="));
@@ -100,11 +114,11 @@ private:
 			REQUIRE(start <= end);
 			REQUIRE(end < response->body.size());
 			response->status = HTTPStatusCode::PartialContent_206;
-			response->headers.Insert("Content-Range",
-			                         StringUtil::Format("bytes %llu-%llu/%llu", start, end, response->body.size()));
+			response->headers.InsertIfAbsent(
+			    "Content-Range", StringUtil::Format("bytes %llu-%llu/%llu", start, end, response->body.size()));
 			response->body = response->body.substr(start, end - start + 1);
 		}
-		response->headers.Insert("Content-Length", to_string(response->body.size()));
+		response->headers.InsertIfAbsent("Content-Length", to_string(response->body.size()));
 		response->reason = HTTPUtil::GetStatusMessage(response->status);
 		return response;
 	}
@@ -156,17 +170,16 @@ struct MetadataReadTest {
 		// Each read gets a new connection and HTTPFS query state. Only the database's external cache survives.
 		Connection connection(database);
 		connection.BeginTransaction();
-		auto fs = make_shared_ptr<CachingFileSystemWrapper>(FileSystem::GetFileSystem(*connection.context),
-		                                                    *database.instance);
-		auto result = IcebergTableMetadata::Parse(file, *fs, codec);
+		auto result = IcebergTableMetadata::Parse(file, FileSystem::GetFileSystem(*connection.context), codec,
+		                                          connection.context->GetContext());
 		connection.Commit();
 		return result;
 	}
 
-	static string Fixture(const string &path) {
-		auto fs = FileSystem::CreateLocal();
+	string Fixture(const string &path) {
+		auto &fs = FileSystem::GetLocal(*database.instance);
 		return IcebergUtils::FileToString(
-		    fs->JoinPath(FileSystem::GetWorkingDirectory(), "data/persistent/iceberg", path), *fs);
+		    fs.JoinPath(FileSystem::GetWorkingDirectory(), "data/persistent/iceberg", path), fs);
 	}
 
 	shared_ptr<MetadataHTTPState> state;
@@ -175,11 +188,71 @@ struct MetadataReadTest {
 
 } // namespace
 
+TEST_CASE("A root can carry forward an Avro delete manifest in its original entry order", "[iceberg_metadata]") {
+	const auto content = IcebergManifestContentType::DELETE;
+	IcebergManifestEntry position_delete {};
+	position_delete.status = IcebergManifestEntryStatusType::DELETED;
+	position_delete.data_file.content = IcebergManifestEntryContentType::POSITION_DELETES;
+	IcebergManifestEntry equality_delete {};
+	equality_delete.status = IcebergManifestEntryStatusType::EXISTING;
+	equality_delete.data_file.content = IcebergManifestEntryContentType::EQUALITY_DELETES;
+	equality_delete.data_file.equality_ids = {7};
+	IcebergManifestListEntry source {IcebergManifestFile("deletes.avro", 128, 42, IcebergManifest(1, content, 5)),
+	                                 IcebergManifestMetadata(2, 1, 3, content),
+	                                 {position_delete, equality_delete}};
+
+	IcebergRootManifest root;
+	root.entries.emplace_back(IcebergDeleteManifestRef {});
+	auto &ref = std::get<IcebergDeleteManifestRef>(root.entries.back());
+	ref.location = source.GetFile().manifest_path;
+	CHECK(ref.GetManifestFormatVersion() == 0);
+	CHECK_FALSE(ref.target);
+	auto entries_owner = source.ShareManifestEntries();
+	REQUIRE_THROWS_AS(IcebergAvroDataManifest(*source.manifest_metadata, entries_owner), InternalException);
+	ref.target = make_shared_ptr<const IcebergAvroDeleteManifest>(*source.manifest_metadata, std::move(entries_owner));
+	CHECK(ref.target->metadata.format_version == 3);
+	REQUIRE(ref.target->entries.get() == &source.GetManifestEntries());
+
+	source.ResetManifestEntries();
+	const auto &entries = *ref.target->entries;
+	REQUIRE(entries.size() == 2);
+	CHECK(entries[0].status == IcebergManifestEntryStatusType::DELETED);
+	CHECK(entries[1].data_file.content == IcebergManifestEntryContentType::EQUALITY_DELETES);
+	REQUIRE(entries[1].data_file.equality_ids.size() == 1);
+	CHECK(entries[1].data_file.equality_ids[0] == 7);
+}
+
+TEST_CASE("A data manifest reference identifies its encoding before loading the child", "[iceberg_metadata]") {
+	IcebergDataManifestRef ref;
+	SECTION("Carried-forward Avro data manifest") {
+		using AvroTarget = shared_ptr<const IcebergAvroDataManifest>;
+		CHECK(ref.GetManifestFormatVersion() == 0);
+		CHECK_FALSE(std::get<AvroTarget>(ref.target));
+		IcebergManifestEntry entry {};
+		entry.data_file.content = IcebergManifestEntryContentType::DATA;
+		auto entries = make_shared_ptr<vector<IcebergManifestEntry>>();
+		entries->push_back(std::move(entry));
+		ref.target = make_shared_ptr<const IcebergAvroDataManifest>(
+		    IcebergManifestMetadata(2, 1, 1, IcebergManifestContentType::DATA), std::move(entries));
+		CHECK(std::get<AvroTarget>(ref.target)->entries->front().data_file.content ==
+		      IcebergManifestEntryContentType::DATA);
+	}
+	SECTION("Parquet leaf with column files") {
+		auto &leaf = ref.target.emplace<IcebergLeafManifestRef>();
+		leaf.column_files.emplace().emplace_back().location = "columns.parquet";
+		CHECK(ref.GetManifestFormatVersion() == 4);
+		CHECK_FALSE(leaf.manifest);
+		leaf.manifest = make_shared_ptr<const IcebergLeafManifest>();
+		CHECK(leaf.manifest->entries.empty());
+		CHECK(leaf.column_files->front().location == "columns.parquet");
+	}
+}
+
 TEST_CASE("Metadata downloads preserve shared open options and named credentials", "[iceberg_metadata]") {
 	MetadataReadTest test;
 	test.Query("CREATE SECRET metadata_token (TYPE HTTP, BEARER_TOKEN 'metadata-test-token', "
 	           "SCOPE 'http://iceberg-metadata.invalid')");
-	auto contents = MetadataReadTest::Fixture("lineitem_iceberg/metadata/v2.metadata.json");
+	auto contents = test.Fixture("lineitem_iceberg/metadata/v2.metadata.json");
 	test.state->files["/metadata.json"] = contents;
 	OpenFileInfo file(string(ORIGIN) + "/metadata.json");
 	file.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
@@ -201,6 +274,42 @@ TEST_CASE("Metadata downloads preserve shared open options and named credentials
 	CHECK(test.state->requests[0].type == RequestType::GET_REQUEST);
 	CHECK_FALSE(test.state->requests[0].headers.HasHeader("Range"));
 	CHECK(test.state->requests[0].bearer_token == "metadata-test-token");
+}
+
+TEST_CASE("Parquet manifest footer and data reads use the supplied file options", "[iceberg_parquet_manifest]") {
+	MetadataReadTest test;
+	auto &fs = FileSystem::GetLocal(*test.database.instance);
+	auto path = fs.JoinPath(FileSystem::GetWorkingDirectory(), UUID::ToString(UUID::GenerateRandomUUID()) + ".parquet");
+	test.Query("COPY (SELECT 0 AS kind, {'s':1} AS tracking, 'data.parquet' AS path, 'parquet' AS fmt, "
+	           "12::BIGINT AS bytes, 3::BIGINT AS rows) TO '" +
+	           path +
+	           "' (FORMAT PARQUET, FIELD_IDS {kind:134, tracking:{__duckdb_field_id:147,s:0}, "
+	           "path:100, fmt:101, bytes:104, rows:103}, KV_METADATA {'schema-id':'0','format-version':'4'})");
+	auto &bytes = test.state->files["/metadata/leaf.parquet"];
+	bytes = IcebergUtils::FileToString(path, fs);
+	fs.RemoveFile(path);
+	test.Query("CREATE SECRET manifest_token (TYPE HTTP, BEARER_TOKEN 'table-token', "
+	           "SCOPE 'http://iceberg-metadata.invalid')");
+	test.Query("CREATE SECRET path_token (TYPE HTTP, BEARER_TOKEN 'path-token', "
+	           "SCOPE 'http://iceberg-metadata.invalid/metadata/')");
+	test.Query("SET GLOBAL enable_external_file_cache = false");
+
+	Connection connection(test.database);
+	connection.BeginTransaction();
+	OpenFileInfo file(string(ORIGIN) + "/metadata/leaf.parquet");
+	IcebergFileSecret("manifest_token").Apply(file);
+	file.extended_info->options["file_size"] = Value::UBIGINT(bytes.size());
+	file.extended_info->options["validate_external_file_cache"] = Value::BOOLEAN(false);
+	auto original = file.ToValue();
+	auto result = ParquetManifestReader::ReadLeaf(*connection.context, file);
+	connection.Commit();
+	REQUIRE(result.entries.size() == 1);
+	CHECK(result.entries[0].location == "data.parquet");
+	CHECK(file.ToValue() == original);
+	REQUIRE(test.state->Count(RequestType::GET_REQUEST) > 0);
+	for (auto &request : test.state->requests) {
+		CHECK(request.bearer_token == "table-token");
+	}
 }
 
 TEST_CASE("Metadata downloads respect explicit download choices and known file metadata", "[iceberg_metadata]") {
@@ -274,7 +383,7 @@ TEST_CASE("Versioned metadata reuses the external file cache across connections"
 		fixture = "lineitem_iceberg_gz/metadata/v2.gz.metadata.json";
 		snapshot_id = 4468019210336628573;
 	}
-	test.state->files[path] = MetadataReadTest::Fixture(fixture);
+	test.state->files[path] = test.Fixture(fixture);
 	OpenFileInfo file(string(ORIGIN) + path);
 	for (idx_t i = 0; i < 2; i++) {
 		auto metadata = test.ReadMetadata(file, codec);
@@ -286,7 +395,7 @@ TEST_CASE("Versioned metadata reuses the external file cache across connections"
 	CHECK_FALSE(file.extended_info);
 
 	// A new metadata location must not reuse the previous version's bytes.
-	test.state->files["/v1.metadata.json"] = MetadataReadTest::Fixture("lineitem_iceberg/metadata/v1.metadata.json");
+	test.state->files["/v1.metadata.json"] = test.Fixture("lineitem_iceberg/metadata/v1.metadata.json");
 	auto previous = test.ReadMetadata(string(ORIGIN) + "/v1.metadata.json");
 	REQUIRE(previous.current_snapshot_id);
 	CHECK(*previous.current_snapshot_id == 7817332053627255703);
@@ -296,7 +405,7 @@ TEST_CASE("Versioned metadata reuses the external file cache across connections"
 
 TEST_CASE("Metadata caching respects explicit validation and disabled caching", "[iceberg_metadata]") {
 	MetadataReadTest test;
-	test.state->files["/metadata.json"] = MetadataReadTest::Fixture("lineitem_iceberg/metadata/v2.metadata.json");
+	test.state->files["/metadata.json"] = test.Fixture("lineitem_iceberg/metadata/v2.metadata.json");
 	OpenFileInfo file(string(ORIGIN) + "/metadata.json");
 	SECTION("The caller requires validation") {
 		file.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
@@ -321,7 +430,7 @@ TEST_CASE("A failed metadata download is retried by the next read", "[iceberg_me
 	OpenFileInfo file(string(ORIGIN) + "/metadata.json");
 	REQUIRE_THROWS_AS(test.ReadMetadata(file), HTTPException);
 	CHECK(test.state->Count(RequestType::GET_REQUEST) == 1);
-	test.state->files["/metadata.json"] = MetadataReadTest::Fixture("lineitem_iceberg/metadata/v2.metadata.json");
+	test.state->files["/metadata.json"] = test.Fixture("lineitem_iceberg/metadata/v2.metadata.json");
 	auto metadata = test.ReadMetadata(file);
 	REQUIRE(metadata.current_snapshot_id);
 	CHECK(*metadata.current_snapshot_id == 2354745328521181395);
@@ -353,9 +462,12 @@ TEST_CASE("A manifest with an unknown content value fails with a clear error", "
 	metadata.insert("partition-spec-id", Value("0"));
 	metadata.insert("content", Value("bogus"));
 	IcebergTableMetadata table_metadata {IcebergTableMetadataSchemas()};
+	IcebergManifest descriptor(0, IcebergManifestContentType::DATA, 0);
 
-	REQUIRE_THROWS_AS(IcebergManifestMetadata::FromAvroMetadata(metadata, "manifest-0.avro", table_metadata, 0),
-	                  InvalidConfigurationException);
-	REQUIRE_THROWS_WITH(IcebergManifestMetadata::FromAvroMetadata(metadata, "manifest-0.avro", table_metadata, 0),
-	                    Catch::Contains("bogus"));
+	REQUIRE_THROWS_AS(
+	    IcebergManifestMetadata::FromAvroMetadata(metadata, "manifest-0.avro", table_metadata, descriptor),
+	    InvalidConfigurationException);
+	REQUIRE_THROWS_WITH(
+	    IcebergManifestMetadata::FromAvroMetadata(metadata, "manifest-0.avro", table_metadata, descriptor),
+	    Catch::Contains("bogus"));
 }

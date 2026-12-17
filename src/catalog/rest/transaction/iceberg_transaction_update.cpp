@@ -9,18 +9,20 @@ IcebergTransactionAlterUpdate::IcebergTransactionAlterUpdate(IcebergTransaction 
 IcebergTransactionAlterUpdate::~IcebergTransactionAlterUpdate() {
 }
 
-IcebergTable &IcebergTransactionAlterUpdate::GetOrInitializeTable(const IcebergTable &table) {
-	auto table_key = table.GetTableKey();
-	auto it = updated_tables.find(table_key);
+IcebergTable &IcebergTransactionAlterUpdate::GetOrInitializeTable(ClientContext &context, const IcebergTable &table,
+                                                                  int32_t max_version) {
+	auto table_id = table.GetEntryId();
+	auto it = updated_tables.find(table_id);
 	if (it == updated_tables.end()) {
-		auto state = transaction.GetLatestTableState(table_key);
-		auto &transaction_state = state ? *state : transaction.GetOrCreateTransactionTableState(table);
-		auto &updated_table = transaction_state.GetOrCreateTransactionInfo(transaction);
-		it = updated_tables.emplace(table_key, updated_table).first;
-		transaction.VerifyAlterUpdateAtomicity(*this);
+		transaction.ValidateCommit(IcebergCatalogChange::UPDATE_TABLE);
+		auto state = transaction.GetLatestTableState(table_id);
+		auto &transaction_state = state ? *state : transaction.GetOrCreateTransactionTableState(context, table);
+		auto &updated_table = transaction_state.GetOrCreateTransactionInfo(context);
+		it = updated_tables.emplace(table_id, updated_table).first;
 	}
 	auto &result = it->second.get();
-	transaction.SetLatestTableState(table_key, IcebergTableStatus::ALIVE);
+	result.GetMetadata().RequireWritableVersion(max_version);
+	transaction.SetLatestTableState(table_id, IcebergTableStatus::ALIVE);
 	return result;
 }
 
@@ -34,14 +36,13 @@ bool IcebergTransactionAlterUpdate::HasUpdates() const {
 	return false;
 }
 
-IcebergTable &IcebergTransactionAlterUpdate::CreateTable(const string &table_key, IcebergTable &&table) {
-	auto &state = transaction.SetTransactionTableState(table_key, std::move(table), IcebergTableStatus::ALIVE);
+IcebergTable &IcebergTransactionAlterUpdate::CreateTable(const IcebergEntryId &table_id, IcebergTable &&table) {
+	auto &state = transaction.SetTransactionTableState(table_id, std::move(table), IcebergTableStatus::ALIVE);
 	auto &created_table = state.GetInfo();
-	auto emplace_res = updated_tables.emplace(table_key, created_table);
+	auto emplace_res = updated_tables.emplace(table_id, created_table);
 	if (!emplace_res.second) {
-		throw InternalException("Table %s was already created somehow?", table_key);
+		throw InternalException("Table %s was already created somehow?", table_id.ToString());
 	}
-	transaction.VerifyAlterUpdateAtomicity(*this);
 	return created_table;
 }
 

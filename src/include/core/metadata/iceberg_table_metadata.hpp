@@ -1,7 +1,7 @@
 #pragma once
 
 #include "duckdb/common/file_system.hpp"
-#include "duckdb/storage/external_file_cache/caching_file_system_wrapper.hpp"
+#include "duckdb/common/map.hpp"
 
 #include "core/metadata/schema/iceberg_column_definition.hpp"
 #include "core/metadata/schema/iceberg_table_schema.hpp"
@@ -40,6 +40,10 @@ public:
 //! One blob of a table statistics file, as listed in the table metadata ("blob-metadata")
 struct IcebergStatisticsBlob {
 public:
+	//! The number of distinct values the blob records, when it is a theta sketch of one field
+	optional<int64_t> GetDistinctCount() const;
+
+public:
 	string type;
 	int64_t snapshot_id = 0;
 	int64_t sequence_number = 0;
@@ -64,7 +68,7 @@ public:
 struct IcebergTableMetadataSchemas {
 public:
 	IcebergTableMetadataSchemas() = default;
-	explicit IcebergTableMetadataSchemas(unordered_map<int32_t, shared_ptr<const IcebergTableSchema>> schemas_p)
+	explicit IcebergTableMetadataSchemas(map<int32_t, shared_ptr<const IcebergTableSchema>> schemas_p)
 	    : schemas(std::move(schemas_p)) {
 		for (auto &[_, schema] : schemas) {
 			if (!schema) {
@@ -74,15 +78,18 @@ public:
 	}
 
 public:
+	//! Find the highest schema id containing a field, including a field that has since been dropped.
+	optional_ptr<const IcebergTableSchema> FindSchemaWithFieldId(int32_t field_id) const;
 	optional_ptr<const IcebergColumnDefinition> FindColumnByFieldId(int32_t field_id) const;
 	const IcebergTableSchema &GetSchemaFromId(int32_t schema_id) const;
+	//! Visit schemas in ascending schema-id order.
 	void ForEachSchema(const std::function<void(const IcebergTableSchema &)> &callback) const;
 	bool IsEmpty() const;
 	const IcebergTableSchema &AddSchemaOrGetExisting(shared_ptr<IcebergTableSchema> schema);
 
 private:
 	//! schema_id -> schema
-	unordered_map<int32_t, shared_ptr<const IcebergTableSchema>> schemas;
+	map<int32_t, shared_ptr<const IcebergTableSchema>> schemas;
 };
 
 //! A structure to store "LoadTableResult" information that changes as a transaction goes on
@@ -98,8 +105,11 @@ public:
 public:
 	//! Opens `file` with its extended information, such as its named secret
 	static rest_api_objects::TableMetadata Parse(const OpenFileInfo &file, FileSystem &fs,
-	                                             const string &metadata_compression_codec);
-	static IcebergTableMetadata FromTableMetadata(const rest_api_objects::TableMetadata &table_metadata);
+	                                             const string &metadata_compression_codec,
+	                                             optional_ptr<Context> remote_cache_context = nullptr);
+	static IcebergTableMetadata FromTableMetadata(const rest_api_objects::TableMetadata &table_metadata,
+	                                              const string &fallback_location = "");
+	void RequireWritableVersion(int32_t max_version = MAX_ICEBERG_WRITE_VERSION) const;
 	IcebergTableMetadata Copy() const;
 	static string GetMetaDataPath(ClientContext &context, const string &path, FileSystem &fs,
 	                              const IcebergOptions &options);
@@ -120,15 +130,14 @@ public:
 	static bool UnsafeVersionGuessingEnabled(ClientContext &context);
 	static string GetTableVersionFromHint(const string &path, FileSystem &fs, string version_format);
 	static string GuessTableVersion(const string &meta_path, FileSystem &fs, const IcebergOptions &options);
-	static string PickTableVersion(vector<OpenFileInfo> &found_metadata, string &version_pattern, string &glob);
+	static string PickTableVersion(const vector<OpenFileInfo> &found_metadata, const string &glob);
 
 	//! Internal JSON parsing functions
 	optional_ptr<const IcebergSnapshot> FindSnapshotByIdInternal(int64_t target_id) const;
 	const IcebergTableSchema &GetSchemaFromId(int32_t schema_id) const;
-	//! Searches every schema (current and historical) for a column with the given field-id.
-	//! Used to resolve equality-delete columns that have since been dropped from the table.
 	optional_ptr<const IcebergColumnDefinition> FindColumnByFieldId(int32_t field_id) const;
 	optional_ptr<const IcebergPartitionSpec> FindPartitionSpecById(int32_t spec_id) const;
+	optional_ptr<const IcebergPartitionSpec> FindDataFilePartitionSpec(int32_t spec_id) const;
 	optional_ptr<const IcebergSortOrder> FindSortOrderById(int32_t sort_id) const;
 	optional_ptr<const IcebergStatisticsFile> FindStatisticsFile(int64_t snapshot_id) const;
 	IcebergSnapshotScanInfo GetSnapshot(const IcebergSnapshotLookup &lookup) const;
@@ -155,6 +164,13 @@ public:
 	void VerifyDataFileFormat() const;
 	void VerifyDeleteFileFormat() const;
 	string ToJSON() const;
+	//! The 'statistics' and 'partition-statistics' files to write: those of snapshots that still exist, as JSON
+	string StatisticsToWrite() const {
+		return StatisticsJSON(statistics_json);
+	}
+	string PartitionStatisticsToWrite() const {
+		return StatisticsJSON(partition_statistics_json);
+	}
 	void WriteMetadata(ClientContext &context, const string &path) const;
 	bool WriteVersionHint(ClientContext &context, const string &path, const string &metadata_json_path) const;
 
@@ -171,6 +187,7 @@ private:
 	JSONMutableValue TablePropertiesToJSON(JSONWriter &writer) const;
 	JSONMutableValue SnapshotsToJSON(JSONWriter &writer) const;
 	JSONMutableValue SnapshotLogToJSON(JSONWriter &writer) const;
+	JSONMutableValue MetadataLogToJSON(JSONWriter &writer) const;
 	JSONMutableValue SortOrdersToJSON(JSONWriter &writer) const;
 
 public:
@@ -206,6 +223,8 @@ public:
 	vector<pair<int64_t /*snapshot_id*/, timestamp_ms_t>> snapshot_log;
 	//! Table statistics files, at most one per snapshot
 	vector<IcebergStatisticsFile> statistics;
+	//! Partition statistics files, at most one per snapshot
+	vector<IcebergStatisticsFile> partition_statistics;
 	vector<IcebergFieldMapping> mappings;
 
 	//! Custom write paths from table properties
@@ -222,6 +241,11 @@ public:
 
 private:
 	int32_t current_schema_id = 0;
+	//! 'statistics' and 'partition-statistics' as JSON arrays (empty if absent). DuckDB doesn't write statistics
+	//! files, but keeps those of other engines when it commits.
+	string statistics_json;
+	string partition_statistics_json;
+	string StatisticsJSON(const string &statistics_json) const;
 	IcebergTableMetadataSchemas schemas;
 };
 

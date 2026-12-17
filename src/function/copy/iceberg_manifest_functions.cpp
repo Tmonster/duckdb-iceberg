@@ -38,8 +38,9 @@ shared_ptr<const IcebergTableMetadata> LoadMetadata(ClientContext &context, Tabl
 	}
 	metadata_path = input.inputs[1].GetValue<string>();
 	auto metadata = IcebergUtils::ResolveTableMetadata(context, metadata_path, IcebergOptions()).metadata;
-	if (metadata->iceberg_version < 2) {
-		// V1 manifest entries name their snapshot, so they can't be written before it
+	if (metadata->iceberg_version < 2 || metadata->iceberg_version > 3) {
+		// V1 manifest entries name their snapshot, so they can't be written before it; V4 snapshots have a root
+		// manifest instead of a manifest list
 		throw NotImplementedException("%s supports Iceberg V2 and V3 tables, not V%d", function_name,
 		                              metadata->iceberg_version);
 	}
@@ -198,7 +199,7 @@ string CreateCommitRequest(const IcebergTableMetadata &metadata, optional_ptr<co
 	rest_api_objects::TableUpdate add_snapshot;
 	add_snapshot.add_snapshot_update = rest_api_objects::AddSnapshotUpdate();
 	add_snapshot.add_snapshot_update->base_update.action = "add-snapshot";
-	add_snapshot.add_snapshot_update->snapshot = snapshot.ToRESTObject();
+	add_snapshot.add_snapshot_update->snapshot = snapshot.ToRESTObject(metadata);
 	request.updates.push_back(std::move(add_snapshot));
 
 	rest_api_objects::SnapshotReference main_ref;

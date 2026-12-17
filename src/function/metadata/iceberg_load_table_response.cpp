@@ -9,9 +9,9 @@
 
 #include "function/iceberg_functions.hpp"
 #include "common/iceberg_utils.hpp"
+#include "catalog/rest/api/api_utils.hpp"
 #include "catalog/rest/api/catalog_api.hpp"
 #include "catalog/rest/api/catalog_utils.hpp"
-#include "catalog/rest/api/url_utils.hpp"
 #include "catalog/rest/iceberg_catalog.hpp"
 #include "catalog/rest/iceberg_rest_backend.hpp"
 #include "catalog/rest/catalog_entry/schema/iceberg_schema_entry.hpp"
@@ -46,18 +46,11 @@ static unique_ptr<HTTPResponse> MakeRequest(ClientContext &context, const Iceber
 	auto &ic_table_entry = bind_data.table_entry;
 
 	auto &rest = IcebergRestBackend::Get(ic_catalog);
-	auto url_builder = rest.GetBaseUrl();
-	url_builder.AddPrefixComponents(rest.prefix);
-	url_builder.AddPathComponent(IRCPathComponent::RegularComponent("namespaces"));
-	url_builder.AddPathComponent(
-	    IRCPathComponent::NamespaceComponent(ic_schema.namespace_items, rest.namespace_separator));
-	url_builder.AddPathComponent(IRCPathComponent::RegularComponent("tables"));
-	url_builder.AddPathComponent(IRCPathComponent::RegularComponent(ic_table_entry.name.GetIdentifierName()));
+	auto url_builder =
+	    IRCAPI::GetTableEndpoint(rest, ic_schema.namespace_items, ic_table_entry.name.GetIdentifierName());
 
 	HTTPHeaders headers(*context.db);
-	if (rest.options.access_mode == IRCAccessDelegationMode::VENDED_CREDENTIALS) {
-		headers.Insert("X-Iceberg-Access-Delegation", "vended-credentials");
-	}
+	APIUtils::AddAccessDelegationHeader(headers, rest.options.access_mode);
 	unique_ptr<HTTPResponse> response =
 	    rest.auth_handler->Request(RequestType::GET_REQUEST, context, url_builder, headers);
 	if (!response->Success()) {
@@ -65,6 +58,42 @@ static unique_ptr<HTTPResponse> MakeRequest(ClientContext &context, const Iceber
 		                  EnumUtil::ToString(response->status), response->body);
 	}
 	return response;
+}
+
+struct IcebergLoadTableResponseJSON {
+	string body;
+	//! The REST request the response was returned for, unset for other catalog types
+	optional<string> url;
+};
+
+static IcebergLoadTableResponseJSON LoadResponse(ClientContext &context,
+                                                 const IcebergLoadTableResponseBindData &bind_data) {
+	IcebergLoadTableResponseJSON result;
+	auto &backend = bind_data.ic_catalog.GetBackend();
+	if (backend.TryCast<IcebergRestBackend>()) {
+		// The response exactly as the server returned it
+		auto response = MakeRequest(context, bind_data);
+		result.body = response->body;
+		result.url = response->url;
+		return result;
+	}
+	// Other catalogs have no LoadTable response: report the table as the catalog loads it
+	auto id = bind_data.ic_schema.GetEntryId(bind_data.table_entry.name.GetIdentifierName());
+	auto load_result = backend.LoadTable(context, id);
+	if (load_result.error) {
+		load_result.error->Throw();
+	}
+	auto &loaded = *load_result.value;
+	JSONWriter writer;
+	auto root = writer.CreateObject();
+	writer.SetRoot(root);
+	auto metadata_location = loaded.GetMetadataLocation();
+	if (metadata_location) {
+		root.AddString("metadata-location", *metadata_location);
+	}
+	root.Add("metadata", loaded.GetSpecMetadata().ToJSON(writer));
+	result.body = writer.ToString(JSONWriteFlags::ALLOW_INF_AND_NAN);
+	return result;
 }
 
 static unique_ptr<FunctionData> IcebergLoadTableResponseBind(ClientContext &context, TableFunctionBindInput &input,
@@ -78,11 +107,8 @@ static unique_ptr<FunctionData> IcebergLoadTableResponseBind(ClientContext &cont
 		throw InvalidInputException("'%s' is not a table", input_string);
 	}
 	auto &table = catalog_entry->Cast<TableCatalogEntry>();
-	auto rest = table.catalog.GetCatalogType() == "iceberg"
-	                ? table.catalog.Cast<IcebergCatalog>().GetBackend().TryCast<IcebergRestBackend>()
-	                : nullptr;
-	if (!rest) {
-		throw InvalidInputException("Table '%s' is not an Iceberg REST catalog table", input_string);
+	if (table.catalog.GetCatalogType() != "iceberg") {
+		throw InvalidInputException("Table '%s' is not an Iceberg catalog table", input_string);
 	}
 
 	auto &table_entry = catalog_entry->Cast<IcebergTableSchemaVersion>();
@@ -146,10 +172,10 @@ static void IcebergLoadTableResponseFunction(ClientContext &context, TableFuncti
 	}
 	global_state.done = true;
 
-	auto response = MakeRequest(context, bind_data);
+	auto response = LoadResponse(context, bind_data);
 
 	// Parse the response as JSON
-	auto doc = ICUtils::APIResultToDoc(response->body);
+	auto doc = ICUtils::APIResultToDoc(response.body);
 	auto root = doc->GetRoot();
 
 	auto load_result = ICUtils::ParseLoadTableResult(root);
@@ -234,8 +260,12 @@ static void IcebergLoadTableResponseFunction(ClientContext &context, TableFuncti
 
 	// request_url
 	auto &request_endpoint_vector = output.data[4];
-	FlatVector::GetDataMutable<string_t>(request_endpoint_vector)[0] =
-	    StringVector::AddString(request_endpoint_vector, response->url);
+	if (response.url) {
+		FlatVector::GetDataMutable<string_t>(request_endpoint_vector)[0] =
+		    StringVector::AddString(request_endpoint_vector, *response.url);
+	} else {
+		FlatVector::ValidityMutable(request_endpoint_vector).SetInvalid(0);
+	}
 }
 
 TableFunctionSet IcebergFunctions::GetIcebergLoadTableResponseFunction() {

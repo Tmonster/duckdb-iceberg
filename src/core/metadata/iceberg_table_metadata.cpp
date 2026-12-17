@@ -17,40 +17,56 @@ namespace duckdb {
 static constexpr const char *THETA_SKETCH_BLOB_TYPE = "apache-datasketches-theta-v1";
 static constexpr const char *NDV_PROPERTY = "ndv";
 
+optional<int64_t> IcebergStatisticsBlob::GetDistinctCount() const {
+	if (type != THETA_SKETCH_BLOB_TYPE || fields.size() != 1) {
+		return optional<int64_t>();
+	}
+	auto property = properties.find(NDV_PROPERTY);
+	if (property == properties.end()) {
+		return optional<int64_t>();
+	}
+	int64_t distinct_count;
+	if (!TryCast::Operation<string_t, int64_t>(string_t(property->second), distinct_count, true) ||
+	    distinct_count < 0) {
+		return optional<int64_t>();
+	}
+	return distinct_count;
+}
+
 optional<int64_t> IcebergStatisticsFile::GetDistinctCount(int32_t field_id) const {
 	for (auto &blob : blobs) {
-		if (blob.type != THETA_SKETCH_BLOB_TYPE || blob.fields.size() != 1 || blob.fields[0] != field_id) {
+		if (blob.fields.size() != 1 || blob.fields[0] != field_id) {
 			continue;
 		}
-		auto property = blob.properties.find(NDV_PROPERTY);
-		if (property == blob.properties.end()) {
-			continue;
+		auto distinct_count = blob.GetDistinctCount();
+		if (distinct_count) {
+			return distinct_count;
 		}
-		int64_t distinct_count;
-		if (!TryCast::Operation<string_t, int64_t>(string_t(property->second), distinct_count, true) ||
-		    distinct_count < 0) {
-			continue;
-		}
-		return distinct_count;
 	}
 	return optional<int64_t>();
 }
 
-optional_ptr<const IcebergColumnDefinition> IcebergTableMetadataSchemas::FindColumnByFieldId(int32_t field_id) const {
-	for (auto &schema_entry : schemas) {
-		auto &schema = *schema_entry.second;
-		auto column = schema.TryGetColumnByFieldId(field_id);
-		if (column) {
-			return column;
+optional_ptr<const IcebergTableSchema> IcebergTableMetadataSchemas::FindSchemaWithFieldId(int32_t field_id) const {
+	for (auto it = schemas.rbegin(); it != schemas.rend(); ++it) {
+		if (it->second->GetSourceIdMap().count(field_id)) {
+			return it->second;
 		}
 	}
 	return nullptr;
+}
+
+optional_ptr<const IcebergColumnDefinition> IcebergTableMetadataSchemas::FindColumnByFieldId(int32_t field_id) const {
+	auto schema = FindSchemaWithFieldId(field_id);
+	return schema ? schema->TryGetColumnByFieldId(field_id) : nullptr;
 }
 
 const IcebergTableSchema &IcebergTableMetadataSchemas::GetSchemaFromId(int32_t schema_id) const {
 	auto it = schemas.find(schema_id);
 	if (it == schemas.end()) {
 		throw InvalidConfigurationException("Schema id %d not found in Iceberg metadata", schema_id);
+	}
+	if (it->second->columns.empty()) {
+		throw InvalidConfigurationException("Iceberg schema %d contains no fields", schema_id);
 	}
 	return *it->second;
 }
@@ -121,6 +137,14 @@ optional_ptr<const IcebergPartitionSpec> IcebergTableMetadata::FindPartitionSpec
 		return nullptr;
 	}
 	return it->second;
+}
+
+optional_ptr<const IcebergPartitionSpec> IcebergTableMetadata::FindDataFilePartitionSpec(int32_t spec_id) const {
+	if (iceberg_version >= 4 && spec_id == IcebergPartitionSpec::NO_SPEC_ID) {
+		static const IcebergPartitionSpec unpartitioned(IcebergPartitionSpec::NO_SPEC_ID);
+		return unpartitioned;
+	}
+	return FindPartitionSpecById(spec_id);
 }
 
 optional_ptr<const IcebergSortOrder> IcebergTableMetadata::FindSortOrderById(int32_t sort_id) const {
@@ -287,7 +311,7 @@ string IcebergTableMetadata::GuessTableVersion(const string &meta_path, FileSyst
 
 		auto found_versions = fs.Glob(fs.JoinPath(meta_path, glob_pattern));
 		if (found_versions.size() > 0) {
-			selected_metadata = PickTableVersion(found_versions, version_pattern, glob_pattern);
+			selected_metadata = PickTableVersion(found_versions, glob_pattern);
 			if (!selected_metadata.empty()) { // Found one
 				return selected_metadata;
 			}
@@ -299,17 +323,45 @@ string IcebergTableMetadata::GuessTableVersion(const string &meta_path, FileSyst
 	    version_format);
 }
 
-string IcebergTableMetadata::PickTableVersion(vector<OpenFileInfo> &found_metadata, string &version_pattern,
-                                              string &glob) {
-	// TODO: Different "table_version" strings could customize this
-	// For now: just sort the versions and take the largest
-	if (!found_metadata.empty()) {
-		std::sort(found_metadata.begin(), found_metadata.end(),
-		          [](const OpenFileInfo &a, const OpenFileInfo &b) { return a.path < b.path; });
-		return found_metadata.back().path;
-	} else {
-		return string();
+//! The number matched by the glob's wildcard, before any '-'
+static optional<int64_t> ParseMetadataVersion(const string &path, const string &glob) {
+	auto wildcard = glob.find('*');
+	if (wildcard == string::npos) {
+		return optional<int64_t>();
 	}
+	auto prefix = glob.substr(0, wildcard);
+	auto suffix = glob.substr(wildcard + 1);
+	auto file_name = StringUtil::GetFileName(path);
+	if (file_name.size() < prefix.size() + suffix.size() || !StringUtil::StartsWith(file_name, prefix) ||
+	    !StringUtil::EndsWith(file_name, suffix)) {
+		return optional<int64_t>();
+	}
+	auto version = file_name.substr(prefix.size(), file_name.size() - prefix.size() - suffix.size());
+	version = version.substr(0, version.find('-'));
+	for (auto c : version) {
+		if (!StringUtil::CharacterIsDigit(c)) {
+			return optional<int64_t>();
+		}
+	}
+	int64_t result;
+	if (!TryCast::Operation<string_t, int64_t>(string_t(version), result, true)) {
+		return optional<int64_t>();
+	}
+	return result;
+}
+
+//! The newest metadata file: the highest version, with files that have no version oldest, then the last path
+string IcebergTableMetadata::PickTableVersion(const vector<OpenFileInfo> &found_metadata, const string &glob) {
+	optional_ptr<const OpenFileInfo> newest;
+	optional<int64_t> newest_version;
+	for (auto &file : found_metadata) {
+		auto version = ParseMetadataVersion(file.path, glob);
+		if (!newest || version > newest_version || (version == newest_version && file.path > newest->path)) {
+			newest = &file;
+			newest_version = version;
+		}
+	}
+	return newest ? newest->path : string();
 }
 
 string IcebergTableMetadata::GetMetaDataPath(ClientContext &context, const string &path, FileSystem &fs,
@@ -415,7 +467,8 @@ int32_t IcebergTableMetadata::GetLastPartitionFieldId() const {
 //! ----------- Parse the Metadata JSON -----------
 
 rest_api_objects::TableMetadata IcebergTableMetadata::Parse(const OpenFileInfo &file, FileSystem &fs,
-                                                            const string &metadata_compression_codec) {
+                                                            const string &metadata_compression_codec,
+                                                            optional_ptr<Context> remote_cache_context) {
 	// Metadata files are immutable, unlike version-hint.text. Reuse cached bytes without reopening for validation.
 	// Preserve an explicit per-file validation policy.
 	OpenFileInfo metadata_file = file;
@@ -427,9 +480,9 @@ rest_api_objects::TableMetadata IcebergTableMetadata::Parse(const OpenFileInfo &
 
 	string json_content;
 	if (metadata_compression_codec == "gzip" || StringUtil::EndsWith(file.path, "gz.metadata.json")) {
-		json_content = IcebergUtils::GzFileToString(metadata_file, fs);
+		json_content = IcebergUtils::GzFileToString(metadata_file, fs, remote_cache_context);
 	} else {
-		json_content = IcebergUtils::FileToString(metadata_file, fs);
+		json_content = IcebergUtils::FileToString(metadata_file, fs, remote_cache_context);
 	}
 	auto doc = JSONDocument::Parse(json_content.c_str(), json_content.size());
 	return rest_api_objects::TableMetadata::FromJSON(doc->GetRoot());
@@ -438,15 +491,23 @@ rest_api_objects::TableMetadata IcebergTableMetadata::Parse(const OpenFileInfo &
 IcebergTableMetadata::IcebergTableMetadata(IcebergTableMetadataSchemas schemas) : schemas(std::move(schemas)) {
 }
 
-IcebergTableMetadata IcebergTableMetadata::FromTableMetadata(const rest_api_objects::TableMetadata &table_metadata) {
+void IcebergTableMetadata::RequireWritableVersion(int32_t max_version) const {
+	if (iceberg_version > max_version) {
+		throw NotImplementedException("This operation is not supported for Iceberg format-version %d tables",
+		                              iceberg_version);
+	}
+}
+
+IcebergTableMetadata IcebergTableMetadata::FromTableMetadata(const rest_api_objects::TableMetadata &table_metadata,
+                                                             const string &fallback_location) {
 	if (table_metadata.format_version < 1) {
 		throw InvalidConfigurationException(
 		    "'format-version' %d in the metadata.json file is not a valid Iceberg format version",
 		    table_metadata.format_version);
 	}
-	if (table_metadata.format_version > MAX_ICEBERG_FORMAT_VERSION) {
+	if (table_metadata.format_version > MAX_ICEBERG_READ_VERSION) {
 		throw NotImplementedException("Iceberg format-version %d is not supported, the highest supported version is %d",
-		                              table_metadata.format_version, MAX_ICEBERG_FORMAT_VERSION);
+		                              table_metadata.format_version, MAX_ICEBERG_READ_VERSION);
 	}
 	// Check before loading snapshots: empty encrypted tables must not accept plaintext writes either.
 	if (table_metadata.properties && table_metadata.properties->count("encryption.key-id")) {
@@ -455,7 +516,7 @@ IcebergTableMetadata IcebergTableMetadata::FromTableMetadata(const rest_api_obje
 	if (table_metadata.encryption_keys && !table_metadata.encryption_keys->empty()) {
 		throw NotImplementedException("Iceberg table encryption is not supported (encryption-keys is not empty)");
 	}
-	unordered_map<int32_t, shared_ptr<const IcebergTableSchema>> schemas;
+	map<int32_t, shared_ptr<const IcebergTableSchema>> schemas;
 	if (table_metadata.schemas) {
 		for (auto &schema : *table_metadata.schemas) {
 			if (!schema.object_1.schema_id) {
@@ -474,10 +535,13 @@ IcebergTableMetadata IcebergTableMetadata::FromTableMetadata(const rest_api_obje
 	IcebergTableMetadata res(IcebergTableMetadataSchemas(std::move(schemas)));
 
 	res.table_uuid = table_metadata.table_uuid;
-	if (!table_metadata.location) {
+	if (table_metadata.location) {
+		res.location = *table_metadata.location;
+	} else if (table_metadata.format_version >= 4 && !fallback_location.empty()) {
+		res.location = fallback_location;
+	} else {
 		throw InvalidConfigurationException("'location' field is missing from the metadata.json file");
 	}
-	res.location = *table_metadata.location;
 	res.iceberg_version = table_metadata.format_version;
 	if (!table_metadata.last_updated_ms) {
 		throw InvalidConfigurationException("'last-updated-ms' field is missing from the metadata.json file");
@@ -491,6 +555,25 @@ IcebergTableMetadata IcebergTableMetadata::FromTableMetadata(const rest_api_obje
 	}
 	if (table_metadata.refs) {
 		res.refs = table_metadata.refs->Copy();
+	}
+	// Statistics files of other engines, kept as they are
+	if (table_metadata.statistics && !table_metadata.statistics->empty()) {
+		JSONWriter writer;
+		auto array = writer.CreateArray();
+		for (auto &file : *table_metadata.statistics) {
+			array.Append(file.ToJSON(writer));
+		}
+		writer.SetRoot(array);
+		res.statistics_json = writer.ToString(JSONWriteFlags::ALLOW_INF_AND_NAN);
+	}
+	if (table_metadata.partition_statistics && !table_metadata.partition_statistics->empty()) {
+		JSONWriter writer;
+		auto array = writer.CreateArray();
+		for (auto &file : *table_metadata.partition_statistics) {
+			array.Append(file.ToJSON(writer));
+		}
+		writer.SetRoot(array);
+		res.partition_statistics_json = writer.ToString(JSONWriteFlags::ALLOW_INF_AND_NAN);
 	}
 	if (table_metadata.snapshot_log) {
 		res.snapshot_log.reserve(table_metadata.snapshot_log->value.size());
@@ -615,6 +698,16 @@ IcebergTableMetadata IcebergTableMetadata::FromTableMetadata(const rest_api_obje
 			res.statistics.push_back(std::move(statistics_file));
 		}
 	}
+	if (table_metadata.partition_statistics) {
+		res.partition_statistics.reserve(table_metadata.partition_statistics->size());
+		for (auto &file : *table_metadata.partition_statistics) {
+			IcebergStatisticsFile statistics_file;
+			statistics_file.snapshot_id = file.snapshot_id;
+			statistics_file.path = file.statistics_path;
+			statistics_file.file_size_in_bytes = file.file_size_in_bytes;
+			res.partition_statistics.push_back(std::move(statistics_file));
+		}
+	}
 	// Validate default references before a scan or writer can consume the metadata.
 	res.GetLatestSchema();
 	res.GetLatestPartitionSpec();
@@ -645,12 +738,15 @@ IcebergTableMetadata IcebergTableMetadata::Copy() const {
 	}
 	res.snapshot_log = snapshot_log;
 	res.statistics = statistics;
+	res.partition_statistics = partition_statistics;
 	res.mappings = mappings;
 	res.write_data_path = write_data_path;
 	res.write_metadata_path = write_metadata_path;
 	res.table_properties = table_properties;
 	res.metadata_log = metadata_log;
 	res.current_schema_id = current_schema_id;
+	res.statistics_json = statistics_json;
+	res.partition_statistics_json = partition_statistics_json;
 	return res;
 }
 
@@ -687,7 +783,8 @@ const string IcebergTableMetadata::GetDataPath(FileSystem &fs) const {
 	auto write_path = table_properties.find("write.data.path");
 	// If write.data.path property is set, use it; otherwise use default location + "/data"
 	if (write_path != table_properties.end()) {
-		return write_path->second;
+		return iceberg_version >= 4 ? IcebergUtils::ResolveTableRelativeLocation(location, write_path->second)
+		                            : write_path->second;
 	}
 	return fs.JoinPath(location, "data");
 }
@@ -697,7 +794,8 @@ const string IcebergTableMetadata::GetMetadataPath(FileSystem &fs) const {
 	auto metadata_path = table_properties.find("write.metadata.path");
 	// If write.data.path property is set, use it; otherwise use default location + "/metadata"
 	if (metadata_path != table_properties.end()) {
-		return metadata_path->second;
+		return iceberg_version >= 4 ? IcebergUtils::ResolveTableRelativeLocation(location, metadata_path->second)
+		                            : metadata_path->second;
 	}
 	return fs.JoinPath(location, "metadata");
 }
@@ -786,7 +884,7 @@ JSONMutableValue IcebergTableMetadata::SnapshotsToJSON(JSONWriter &writer) const
 	auto snapshots_array = writer.CreateArray();
 	for (auto &it : snapshots) {
 		auto &snapshot = it.second;
-		auto snapshot_rest_object = snapshot.ToRESTObject();
+		auto snapshot_rest_object = snapshot.ToMetadataObject();
 		snapshots_array.Append(snapshot_rest_object.ToJSON(writer));
 	}
 	return snapshots_array;
@@ -794,11 +892,21 @@ JSONMutableValue IcebergTableMetadata::SnapshotsToJSON(JSONWriter &writer) const
 
 JSONMutableValue IcebergTableMetadata::SnapshotLogToJSON(JSONWriter &writer) const {
 	auto log_array = writer.CreateArray();
-	for (auto &it : snapshots) {
-		auto &snapshot = it.second;
+	for (auto &entry : snapshot_log) {
 		auto log_item = writer.CreateObject();
-		log_item.Add("snapshot-id", writer.CreateSignedInteger(snapshot.snapshot_id));
-		log_item.Add("timestamp-ms", writer.CreateSignedInteger(snapshot.timestamp_ms.value));
+		log_item.Add("snapshot-id", writer.CreateSignedInteger(entry.first));
+		log_item.Add("timestamp-ms", writer.CreateSignedInteger(entry.second.value));
+		log_array.Append(log_item);
+	}
+	return log_array;
+}
+
+JSONMutableValue IcebergTableMetadata::MetadataLogToJSON(JSONWriter &writer) const {
+	auto log_array = writer.CreateArray();
+	for (auto &entry : metadata_log) {
+		auto log_item = writer.CreateObject();
+		log_item.AddString("metadata-file", entry.metadata_file);
+		log_item.Add("timestamp-ms", writer.CreateSignedInteger(entry.timestamp_ms.value));
 		log_array.Append(log_item);
 	}
 	return log_array;
@@ -827,11 +935,21 @@ string IcebergTableMetadata::ToJSON() const {
 	}
 	root_obj.Add("last-updated-ms", writer.CreateSignedInteger(last_updated_ms.value));
 	root_obj.Add("last-column-id", writer.CreateSignedInteger(last_column_id.GetIndex()));
+	if (iceberg_version == 1) {
+		// Required in v1, as the current schema and the fields of the default spec (like Java's TableMetadataParser)
+		auto schema_obj = writer.CreateObject();
+		IcebergCreateTableRequest::PopulateSchema(writer, schema_obj, GetSchemaFromId(current_schema_id));
+		root_obj.Add("schema", schema_obj);
+		auto default_spec = FindPartitionSpecById(default_spec_id);
+		root_obj.Add("partition-spec", default_spec ? default_spec->FieldsToJSON(writer) : writer.CreateArray());
+	}
 	root_obj.Add("schemas", SchemasToJSON(writer));
 	root_obj.Add("current-schema-id", writer.CreateSignedInteger(current_schema_id));
 	root_obj.Add("partition-specs", PartitionsToJSON(writer));
 	root_obj.Add("default-spec-id", writer.CreateSignedInteger(default_spec_id));
-	root_obj.Add("last-partition-id", writer.CreateSignedInteger(last_partition_field_id.GetIndex()));
+	if (iceberg_version >= 2 || HasLastPartitionId()) {
+		root_obj.Add("last-partition-id", writer.CreateSignedInteger(GetLastPartitionFieldId()));
+	}
 	root_obj.Add("properties", TablePropertiesToJSON(writer));
 	if (current_snapshot_id) {
 		root_obj.Add("current-snapshot-id", writer.CreateSignedInteger(*current_snapshot_id));
@@ -841,12 +959,54 @@ string IcebergTableMetadata::ToJSON() const {
 		root_obj.Add("refs", refs->ToJSON(writer));
 	}
 	root_obj.Add("snapshot-log", SnapshotLogToJSON(writer));
+	if (!metadata_log.empty()) {
+		root_obj.Add("metadata-log", MetadataLogToJSON(writer));
+	}
 	root_obj.Add("sort-orders", SortOrdersToJSON(writer));
-	root_obj.Add("default-sort-order-id", writer.CreateSignedInteger(default_sort_order_id.GetIndex()));
+	if (iceberg_version >= 2 || HasSortOrder()) {
+		root_obj.Add("default-sort-order-id", writer.CreateSignedInteger(default_sort_order_id.GetIndex()));
+	}
 	if (iceberg_version >= 3) {
 		// Required since v3 (row lineage)
 		root_obj.Add("next-row-id", writer.CreateSignedInteger(next_row_id ? *next_row_id : 0));
 	}
+	// Keep the statistics files of other engines, except those of snapshots that no longer exist
+	unique_ptr<JSONDocument> statistics_doc;
+	unique_ptr<JSONDocument> partition_statistics_doc;
+	auto add_statistics = [&](const char *key, const string &json, unique_ptr<JSONDocument> &doc) {
+		auto filtered = StatisticsJSON(json);
+		if (filtered.empty()) {
+			return;
+		}
+		doc = JSONDocument::Parse(filtered.c_str(), filtered.size(), JSONReadFlags::ALLOW_INF_AND_NAN);
+		root_obj.Add(key, writer.CreateCopy(doc->GetRoot()));
+	};
+	add_statistics("statistics", statistics_json, statistics_doc);
+	add_statistics("partition-statistics", partition_statistics_json, partition_statistics_doc);
+	return writer.ToString(JSONWriteFlags::ALLOW_INF_AND_NAN);
+}
+
+string IcebergTableMetadata::StatisticsJSON(const string &json) const {
+	if (json.empty()) {
+		return string();
+	}
+	auto doc = JSONDocument::Parse(json.c_str(), json.size(), JSONReadFlags::ALLOW_INF_AND_NAN);
+	JSONWriter writer;
+	auto array = writer.CreateArray();
+	idx_t count = 0;
+	doc->GetRoot().IterateArray([&](JSONValue file) {
+		auto snapshot_id = file.GetMember("snapshot-id");
+		if (snapshot_id.IsValid() && snapshot_id.IsInteger() &&
+		    snapshots.find(snapshot_id.GetSignedInteger()) == snapshots.end()) {
+			return;
+		}
+		array.Append(writer.CreateCopy(file));
+		count++;
+	});
+	if (count == 0) {
+		return string();
+	}
+	writer.SetRoot(array);
 	return writer.ToString(JSONWriteFlags::ALLOW_INF_AND_NAN);
 }
 

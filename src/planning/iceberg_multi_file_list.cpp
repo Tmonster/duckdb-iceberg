@@ -93,16 +93,18 @@ shared_ptr<IcebergDeleteData> IcebergMultiFileList::GetExistingPositionalDeleteD
 }
 
 IcebergDeletePlan IcebergMultiFileList::ProcessDeletes(const IcebergFileScanTask &task) const {
-	IcebergDeleteExecutionContext execution {planner->GetContext(),  FileSystem::GetFileSystem(planner->GetContext()),
-	                                         planner->GetPath(),     planner->GetOptions(),
-	                                         planner->GetMetadata(), planner->GetFileSecret()};
+	IcebergDeleteExecutionContext execution {planner->GetContext(),    FileSystem::GetFileSystem(planner->GetContext()),
+	                                         planner->GetPath(),       planner->ShouldRelocateFiles(),
+	                                         planner->GetMetadata(),   planner->GetFileSecret(),
+	                                         task.qualify_delete_paths};
 	return delete_execution->ProcessDeletes(execution, task.original_file_path, task.delete_files);
 }
 
 unique_ptr<IcebergMultiFileList>
-IcebergMultiFileList::PushdownInternal(TableFilterSet &new_filters, const vector<ColumnIndex> &column_indexes) const {
+IcebergMultiFileList::PushdownInternal(const TableFilterSet &new_filters,
+                                       const vector<ColumnIndex> &column_indexes) const {
 	IcebergTableFilters result_filter_set;
-	for (auto &entry : new_filters) {
+	for (auto &entry : new_filters.ColumnFilters()) {
 		auto projection_index = ProjectionIndex(entry.GetIndex().GetIndex());
 		auto &column_index = column_indexes[projection_index];
 		auto primary_index = column_index.GetPrimaryIndex();
@@ -128,14 +130,13 @@ unique_ptr<MultiFileList>
 IcebergMultiFileList::DynamicFilterPushdown(MultiFileDynamicPushdownInfo &pushdown_info) const {
 	auto &column_indexes = pushdown_info.column_indexes;
 	auto &filters = pushdown_info.filters;
-	if (!filters.HasFilters()) {
+	if (filters.ColumnFilterCount() == 0) {
 		return nullptr;
 	}
 
-	auto filters_copy = filters.Copy();
-	D_ASSERT(filters_copy->FilterCount() >= planner->Filters().FilterCount());
+	D_ASSERT(filters.ColumnFilterCount() >= planner->Filters().FilterCount());
 	bool filters_changed = false;
-	for (auto &entry : filters) {
+	for (auto &entry : filters.ColumnFilters()) {
 		auto &filter =
 		    ExpressionFilter::GetExpressionFilter(entry.Filter(), "IcebergMultiFileList::DynamicFilterPushdown");
 		auto column_id = column_indexes[entry.GetIndex().GetIndex()];
@@ -144,7 +145,7 @@ IcebergMultiFileList::DynamicFilterPushdown(MultiFileDynamicPushdownInfo &pushdo
 			filters_changed = true;
 		}
 	}
-	return filters_changed ? PushdownInternal(*filters_copy, column_indexes) : nullptr;
+	return filters_changed ? PushdownInternal(filters, column_indexes) : nullptr;
 }
 
 unique_ptr<MultiFileList> IcebergMultiFileList::ComplexFilterPushdown(ClientContext &context, const MultiFileOptions &,
@@ -157,9 +158,9 @@ unique_ptr<MultiFileList> IcebergMultiFileList::ComplexFilterPushdown(ClientCont
 	for (const auto &filter : filters) {
 		combiner.AddFilter(filter->Copy());
 	}
-	vector<FilterPushdownResult> unused;
-	auto filter_set = combiner.GenerateTableScanFilters(info.column_indexes, unused);
-	if (!filter_set.HasFilters()) {
+	auto filter_set = IcebergTableFilters::GenerateTableScanFilters(combiner, info.column_indexes);
+	filter_set.Finalize();
+	if (filter_set.ColumnFilterCount() == 0) {
 		return nullptr;
 	}
 	return PushdownInternal(filter_set, info.column_indexes);
@@ -188,9 +189,8 @@ vector<OpenFileInfo> IcebergMultiFileList::GetAllFiles() const {
 }
 
 FileExpandResult IcebergMultiFileList::GetExpandResult() const {
-	if (have_bound) {
-		GetFileInternal(1);
-	}
+	// DuckDB also asks the original list after a filtered view has started. Enumerating here would open
+	// manifests outside that view just to return the same expansion hint.
 	return FileExpandResult::MULTIPLE_FILES;
 }
 

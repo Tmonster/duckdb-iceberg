@@ -11,6 +11,7 @@ namespace duckdb {
 vector<TableFunctionSet> IcebergFunctions::GetTableFunctions(ExtensionLoader &loader) {
 	vector<TableFunctionSet> functions;
 
+	functions.push_back(GetReadMumblingFunction());
 	functions.push_back(GetIcebergSnapshotsFunction());
 	functions.push_back(GetIcebergHistoryFunction());
 	functions.push_back(GetIcebergRefsFunction());
@@ -22,6 +23,8 @@ vector<TableFunctionSet> IcebergFunctions::GetTableFunctions(ExtensionLoader &lo
 	functions.push_back(GetIcebergScanTasksFunction());
 	functions.push_back(GetIcebergMetadataFunction());
 	functions.push_back(GetIcebergColumnStatsFunction());
+	functions.push_back(GetIcebergTableStatsFunction());
+	functions.push_back(GetIcebergPartitionStatisticsFunction());
 	functions.push_back(GetIcebergPartitionStatsFunction());
 	functions.push_back(GetIcebergManifestsFunction());
 	functions.push_back(GetIcebergFilesFunction());
@@ -34,6 +37,7 @@ vector<TableFunctionSet> IcebergFunctions::GetTableFunctions(ExtensionLoader &lo
 	functions.push_back(GetIcebergToDuckLakeFunction());
 	functions.push_back(GetIcebergLoadTableResponseFunction());
 	functions.push_back(GetIcebergExpireSnapshotsFunction());
+	functions.push_back(GetIcebergRemoveOrphanFilesFunction());
 	functions.push_back(GetIcebergRewriteDataFilesFunction());
 	functions.push_back(GetIcebergRollbackToSnapshotFunction());
 	functions.push_back(GetIcebergMoveColumnFunction());

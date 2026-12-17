@@ -20,8 +20,10 @@ public:
 	static vector<TableFunctionSet> GetTableFunctions(ExtensionLoader &loader);
 	static vector<ScalarFunctionSet> GetScalarFunctions();
 	static TableFunctionSet GetIcebergDeletesScanFunction(ClientContext &context);
+	static CopyFunction GetMumblingCopyFunction();
 
 private:
+	static TableFunctionSet GetReadMumblingFunction();
 	static ScalarFunctionSet GetIcebergBucketFunction();
 	static ScalarFunctionSet GetIcebergTruncateFunction();
 	static ScalarFunctionSet GetIcebergTimestampNsFloorFunction();
@@ -43,6 +45,8 @@ private:
 	static TableFunctionSet GetIcebergWriteManifestListFunction();
 	static TableFunctionSet GetIcebergColumnStatsFunction();
 	static TableFunctionSet GetIcebergPartitionStatsFunction();
+	static TableFunctionSet GetIcebergTableStatsFunction();
+	static TableFunctionSet GetIcebergPartitionStatisticsFunction();
 	static TableFunctionSet GetIcebergManifestsFunction();
 	static TableFunctionSet GetIcebergFilesFunction();
 	static TableFunctionSet GetIcebergToDuckLakeFunction();
@@ -53,6 +57,7 @@ private:
 	static TableFunctionSet SetIcebergSchemaPropertiesFunctions();
 	static TableFunctionSet RemoveIcebergSchemaPropertiesFunctions();
 	static TableFunctionSet GetIcebergExpireSnapshotsFunction();
+	static TableFunctionSet GetIcebergRemoveOrphanFilesFunction();
 	static TableFunctionSet GetIcebergRewriteDataFilesFunction();
 	static TableFunctionSet GetIcebergRollbackToSnapshotFunction();
 	static TableFunctionSet GetIcebergMoveColumnFunction();

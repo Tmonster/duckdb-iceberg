@@ -4,11 +4,16 @@
 #include "duckdb/common/operator/add.hpp"
 #include "duckdb/common/operator/subtract.hpp"
 
+#include "core/metadata/iceberg_table_metadata.hpp"
 #include "core/metadata/manifest/iceberg_manifest_list.hpp"
 #include "catalog/rest/catalog_entry/table/iceberg_table.hpp"
 #include "common/iceberg_utils.hpp"
 
 namespace duckdb {
+
+bool IcebergSnapshotScanInfo::HasRootManifest() const {
+	return snapshot && snapshot->root_manifest.has_value();
+}
 
 int64_t IcebergSnapshot::NewSnapshotId() {
 	auto random_number = UUID::GenerateRandomUUID().upper;
@@ -42,18 +47,26 @@ static string OperationTypeToString(IcebergSnapshotOperationType type) {
 	}
 }
 
-rest_api_objects::Snapshot IcebergSnapshot::ToRESTObject() const {
+rest_api_objects::Snapshot IcebergSnapshot::ToMetadataObject() const {
 	rest_api_objects::Snapshot res;
 
 	res.snapshot_id = snapshot_id;
 	res.timestamp_ms = timestamp_ms.value;
-	if (manifest_list.empty()) {
-		throw InvalidConfigurationException("Writing snapshots without a manifest list is not supported");
+	if (root_manifest) {
+		res.root_manifest = root_manifest->location;
+		res.root_size_in_bytes = root_manifest->size_in_bytes;
+		res.key_id = root_manifest->key_id;
+	} else if (!manifest_list.empty()) {
+		res.manifest_list = manifest_list;
+	} else if (!manifests.empty()) {
+		res.manifests = manifests;
+	} else {
+		throw InvalidConfigurationException("Snapshot must contain 'root-manifest', 'manifest-list' or 'manifests'");
 	}
-	res.manifest_list = manifest_list;
 
 	res.summary.operation = OperationTypeToString(operation);
-	res.summary.additional_properties = metrics.ToString();
+	// Keep the summary as committed (it may hold properties of other engines), unless there is none yet
+	res.summary.additional_properties = summary.empty() ? metrics.ToString() : summary;
 
 	if (parent_snapshot_id) {
 		res.parent_snapshot_id = *parent_snapshot_id;
@@ -67,10 +80,20 @@ rest_api_objects::Snapshot IcebergSnapshot::ToRESTObject() const {
 
 	res.schema_id = schema_id;
 
+	// Snapshots committed before a table was upgraded to v3 have no first-row-id
 	if (first_row_id) {
 		res.first_row_id = *first_row_id;
 	}
 
+	return res;
+}
+
+rest_api_objects::Snapshot IcebergSnapshot::ToRESTObject(const IcebergTableMetadata &table_metadata) const {
+	auto res = ToMetadataObject();
+	res.summary.additional_properties = metrics.ToString();
+	if (!first_row_id && table_metadata.iceberg_version >= 3) {
+		throw InvalidConfigurationException("first-row-id required for V3 tables!");
+	}
 	return res;
 }
 
@@ -94,12 +117,25 @@ IcebergSnapshot IcebergSnapshot::ParseSnapshot(const rest_api_objects::Snapshot 
 	}
 
 	ret.timestamp_ms = timestamp_ms_t(snapshot.timestamp_ms);
-	if (snapshot.manifest_list) {
+	if (snapshot.root_manifest) {
+		if (metadata.iceberg_version < 4 || snapshot.manifests || snapshot.manifest_list ||
+		    snapshot.root_manifest->empty() || snapshot.root_size_in_bytes.value_or(0) < 0) {
+			throw InvalidConfigurationException("Invalid root-manifest reference in snapshot %lld",
+			                                    snapshot.snapshot_id);
+		}
+		ret.root_manifest =
+		    IcebergRootManifestRef {*snapshot.root_manifest, snapshot.root_size_in_bytes, snapshot.key_id};
+	} else if (snapshot.root_size_in_bytes) {
+		throw InvalidConfigurationException("Snapshot %lld has root-size-in-bytes without root-manifest",
+		                                    snapshot.snapshot_id);
+	} else if (snapshot.manifest_list) {
 		ret.manifest_list = *snapshot.manifest_list;
 	} else if (snapshot.manifests) {
 		ret.manifests = *snapshot.manifests;
-	} else {
+	} else if (metadata.iceberg_version < 4) {
 		throw InvalidConfigurationException("Snapshot must contain either 'manifest-list' or 'manifests'");
+	} else {
+		throw InvalidConfigurationException("Snapshot must contain 'root-manifest', 'manifest-list' or 'manifests'");
 	}
 	ret.metrics = IcebergSnapshotMetrics(snapshot.summary.additional_properties);
 	ret.summary = snapshot.summary.additional_properties;

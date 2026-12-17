@@ -18,14 +18,17 @@ public:
 	~IcebergTransactionAlterUpdate();
 
 public:
-	IcebergTable &CreateTable(const string &table_key, IcebergTable &&table);
-	IcebergTable &GetOrInitializeTable(const IcebergTable &table);
+	IcebergTable &CreateTable(const IcebergEntryId &table_id, IcebergTable &&table);
+	IcebergTable &GetOrInitializeTable(ClientContext &context, const IcebergTable &table,
+	                                   int32_t max_version = MAX_ICEBERG_WRITE_VERSION);
 	bool HasUpdates() const;
 
 public:
 	IcebergTransaction &transaction;
 	//! All the tables touched in this atomic block
-	unordered_map<string, reference<IcebergTable>> updated_tables;
+	unordered_map<IcebergEntryId, reference<IcebergTable>, IcebergEntryIdHash> updated_tables;
+	//! False while staging or after rejection, unknown during submission, true once accepted.
+	optional<bool> published;
 };
 
 //! Drop a table

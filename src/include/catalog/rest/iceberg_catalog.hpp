@@ -46,8 +46,6 @@ public:
 	optional_ptr<IcebergServerScanPlanning> GetServerScanPlanning() const {
 		return GetBackend().GetServerScanPlanning();
 	}
-	//! The key that identifies a table or view of this catalog in caches and transactions
-	string GetEntryKey(const vector<string> &namespace_items, const string &name) const;
 	//! Whether or not this catalog should search a specific type with the standard priority
 	CatalogLookupBehavior CatalogTypeLookupRule(CatalogType type) const override {
 		switch (type) {
@@ -68,9 +66,15 @@ public:
 	string FoldIdentifier(const string &name) const;
 	//! Applies IDENTIFIER_CASE to the schema and name parts, keeping the catalog alias as written
 	QualifiedName FoldName(const QualifiedName &name) const;
+	//! The key of a namespace in the schema set: its schema parts, from 'start' on, joined with '.'
+	static string GetNamespaceKey(const vector<Identifier> &schema_path, idx_t start = 0);
+	bool SupportsNestedSchemas() const override {
+		return true;
+	}
 
 public:
 	void Initialize(bool load_builtin) override;
+	void OnDetach(ClientContext &context) override;
 	string GetCatalogType() override {
 		return "iceberg";
 	}

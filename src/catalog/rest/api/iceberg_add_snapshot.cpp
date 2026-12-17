@@ -1,8 +1,8 @@
 #include "catalog/rest/api/iceberg_add_snapshot.hpp"
 
 #include "catalog/rest/catalog_entry/table/iceberg_table.hpp"
-#include "core/metadata/snapshot/iceberg_snapshot_writer.hpp"
 #include "catalog/rest/transaction/iceberg_transaction_data.hpp"
+#include "core/metadata/snapshot/iceberg_snapshot_writer.hpp"
 #include "core/metadata/manifest/iceberg_written_manifest.hpp"
 
 namespace duckdb {
@@ -28,6 +28,13 @@ void IcebergAddSnapshot::CreateUpdate(DatabaseInstance &db, ClientContext &conte
 	// the transaction invalidated files: the written manifest may hold them, so the entries are written again
 	auto &transaction_data = commit_state.table_info.transaction_data;
 	bool use_written = !manifest_deletes && !(transaction_data && transaction_data->HasInvalidatedFiles());
+	// A staged snapshot or a concurrent append may have moved the target files since the scan.
+	auto parent = commit_state.GetLatestSnapshot();
+	if ((operation == IcebergSnapshotOperationType::DELETE || operation == IcebergSnapshotOperationType::OVERWRITE) &&
+	    parent && parent->root_manifest &&
+	    parent->snapshot_id == commit_state.table_info.transaction_data->base_snapshot_id) {
+		writer.row_delta.updated_leaves = &updated_leaves;
+	}
 	for (const auto &manifest : pending_manifests) {
 		if (use_written && manifest.GetWrittenManifest()) {
 			writer.AddWrittenManifest(*manifest.GetWrittenManifest());
@@ -35,7 +42,11 @@ void IcebergAddSnapshot::CreateUpdate(DatabaseInstance &db, ClientContext &conte
 			writer.WriteManifest(manifest);
 		}
 	}
-	commit_state.AddWrittenSnapshot(IcebergWrittenSnapshot::Create(std::move(writer)));
+	auto written = IcebergWrittenSnapshot::Create(std::move(writer));
+	for (auto &property : summary_properties) {
+		written.snapshot.summary[property.first] = property.second;
+	}
+	commit_state.AddWrittenSnapshot(std::move(written));
 }
 
 void IcebergAddSnapshot::AddPendingManifest(IcebergPendingManifest manifest) {
@@ -59,6 +70,7 @@ void IcebergAddSnapshot::Merge(IcebergAddSnapshot &other) {
 	if (operation != other.operation) {
 		operation = IcebergSnapshotOperationType::OVERWRITE;
 	}
+	updated_leaves.insert(other.updated_leaves.begin(), other.updated_leaves.end());
 	for (auto &manifest : other.pending_manifests) {
 		AddPendingManifest(std::move(manifest));
 	}
@@ -66,6 +78,10 @@ void IcebergAddSnapshot::Merge(IcebergAddSnapshot &other) {
 
 void IcebergAddSnapshot::SetManifestDeletes(VersionedIcebergManifestDeletes manifest_deletes_p) {
 	manifest_deletes.emplace(std::move(manifest_deletes_p));
+}
+
+void IcebergAddSnapshot::SetSummaryProperty(const string &key, const string &value) {
+	summary_properties[key] = value;
 }
 
 const vector<IcebergPendingManifest> &IcebergAddSnapshot::GetPendingManifests() const {

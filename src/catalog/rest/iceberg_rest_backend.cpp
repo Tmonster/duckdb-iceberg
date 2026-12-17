@@ -235,13 +235,6 @@ void IcebergRestBackend::Configure(ClientContext &context, const rest_api_object
 	capabilities.drop_namespace = endpoint_type == IcebergEndpointType::AWS_GLUE
 	                                  ? IcebergDropNamespaceMode::CASCADE_ONLY
 	                                  : IcebergDropNamespaceMode::RESTRICT;
-	// some catalogs reject the multi-table transactions/commit endpoint; DISABLE_MULTI_TABLE_COMMIT opts out of it
-	capabilities.atomic_multi_table_commit =
-	    !options.disable_multi_table_commit && supported_urls.count("POST /v1/{prefix}/transactions/commit");
-	//! A stage-created table is created by its first commit, a single-table request
-	capabilities.atomic_commit_with_creates = false;
-	//! Every namespace, view, drop and rename is its own request
-	capabilities.atomic_catalog_commit = false;
 	//! certain catalogs (S3 Tables) don't allow deletes and garbage-collect the files themselves
 	capabilities.delete_written_files = options.remove_files_on_delete;
 }
@@ -281,14 +274,6 @@ IcebergRestBackend::LoadNamespaceProperties(ClientContext &context, const Iceber
 // Tables and views
 //===--------------------------------------------------------------------===//
 
-string IcebergRestBackend::GetEntryKey(const IcebergNamespace &ns, const string &name) const {
-	if (ns.levels.empty()) {
-		return name;
-	}
-	auto schema_component = IRCPathComponent::NamespaceComponent(ns.levels, namespace_separator);
-	return schema_component.encoded + "." + name;
-}
-
 IcebergCatalogResult<vector<IcebergListedEntry>>
 IcebergRestBackend::ListEntries(ClientContext &context, const IcebergNamespace &ns, IcebergEntryKind kind) {
 	IcebergListTablesResult listing;
@@ -312,13 +297,13 @@ IcebergRestBackend::ListEntries(ClientContext &context, const IcebergNamespace &
 }
 
 shared_ptr<const IcebergLoadedTable> IcebergRestBackend::GetCachedTable(ClientContext &context,
-                                                                        const string &table_key) {
+                                                                        const IcebergEntryId &table_id) {
 	// Only check cache if MAX_TABLE_STALENESS option is set
 	if (!options.max_table_staleness_micros.IsValid()) {
 		return nullptr;
 	}
 	shared_ptr<const IcebergLoadedTable> result;
-	table_request_cache.Get(context, table_key,
+	table_request_cache.Get(context, table_id,
 	                        [&](shared_ptr<const IcebergLoadTableResponse> cached) { result = std::move(cached); });
 	return result;
 }
@@ -352,9 +337,12 @@ public:
 		return shared_ptr<const IcebergLoadedTable>(std::move(result.result_));
 	}
 
-	bool Publish(shared_ptr<const IcebergLoadedTable> table) override {
-		auto response = shared_ptr_cast<const IcebergLoadedTable, const IcebergLoadTableResponse>(std::move(table));
-		return publication->TryPublish(std::move(response), std::move(etag));
+	shared_ptr<const IcebergLoadedTable> Publish(shared_ptr<const IcebergLoadedTable> table) override {
+		auto response = shared_ptr_cast<const IcebergLoadedTable, const IcebergLoadTableResponse>(table);
+		if (publication->TryPublish(std::move(response), std::move(etag))) {
+			return table;
+		}
+		return nullptr;
 	}
 
 private:
@@ -367,23 +355,29 @@ private:
 
 } // namespace
 
-unique_ptr<IcebergTableLoad> IcebergRestBackend::CreateTableLoad(ClientContext &context, IcebergEntryId id,
-                                                                 const string &table_key) {
-	return make_uniq<IcebergRestTableLoad>(*this, std::move(id), table_request_cache.BeginLoad(table_key));
+IcebergCatalogResult<shared_ptr<const IcebergLoadedTable>> IcebergRestBackend::LoadTable(ClientContext &context,
+                                                                                         const IcebergEntryId &id) {
+	// A standalone read still revalidates the current generation, without publishing it to the cache.
+	return PrepareLoad(id)->Execute(context);
 }
 
-void IcebergRestBackend::OnTableCreated(const string &table_key, shared_ptr<const IcebergLoadedTable> table) {
+unique_ptr<IcebergTableLoad> IcebergRestBackend::PrepareLoad(IcebergEntryId id) {
+	auto publication = table_request_cache.BeginLoad(id);
+	return make_uniq<IcebergRestTableLoad>(*this, std::move(id), std::move(publication));
+}
+
+void IcebergRestBackend::OnTableCreated(const IcebergEntryId &table_id, shared_ptr<const IcebergLoadedTable> table) {
 	table_request_cache.SetOrOverwrite(
-	    table_key, shared_ptr_cast<const IcebergLoadedTable, const IcebergLoadTableResponse>(std::move(table)));
+	    table_id, shared_ptr_cast<const IcebergLoadedTable, const IcebergLoadTableResponse>(std::move(table)));
 }
 
-void IcebergRestBackend::OnTableChanged(const string &table_key, optional_ptr<const IcebergLoadedTable> table,
+void IcebergRestBackend::OnTableChanged(const IcebergEntryId &table_id, optional_ptr<const IcebergLoadedTable> table,
                                         bool dropped) {
 	// Without MAX_TABLE_STALENESS a changed table is revalidated on its next load anyway
 	if (!dropped && !options.max_table_staleness_micros.IsValid()) {
 		return;
 	}
-	table_request_cache.EvictIfCurrent(table_key, table);
+	table_request_cache.EvictIfCurrent(table_id, table);
 }
 
 IcebergCatalogResult<shared_ptr<const IcebergLoadedView>> IcebergRestBackend::LoadView(ClientContext &context,
@@ -519,6 +513,63 @@ IcebergCreatedTable IcebergRestBackend::CreateTable(ClientContext &context, cons
 	// some catalogs fully initialize metadata during non-staged CREATE TABLE and reject follow-up metadata updates
 	created.add_create_updates = stage_create || !options.skip_create_table_metadata_updates;
 	return created;
+}
+
+bool IcebergRestBackend::CanUseMultiTableCommit(const IcebergCommitChanges &changes) const {
+	// A staged create must publish its assert-create requirement through the single-table endpoint.
+	return !changes.has_assert_create && !options.disable_multi_table_commit &&
+	       supported_urls.count("POST /v1/{prefix}/transactions/commit");
+}
+
+void IcebergRestBackend::ValidateCommit(const IcebergCommitChanges &changes,
+                                        optional<IcebergCatalogChange> addition) const {
+	idx_t table_requests = changes.table_change != IcebergTableChangeKind::NONE;
+	auto namespace_requests = changes.namespace_changes;
+	auto view_requests = changes.view_changes;
+	auto updated_tables = changes.updated_tables;
+	if (addition) {
+		switch (*addition) {
+		case IcebergCatalogChange::UPDATE_TABLE:
+			updated_tables++;
+			table_requests += changes.table_change != IcebergTableChangeKind::UPDATE;
+			break;
+		case IcebergCatalogChange::DROP_TABLE:
+		case IcebergCatalogChange::RENAME_TABLE:
+			table_requests++;
+			break;
+		case IcebergCatalogChange::NAMESPACE:
+			namespace_requests++;
+			break;
+		case IcebergCatalogChange::VIEW:
+			view_requests++;
+			break;
+		}
+	}
+	if (table_requests + namespace_requests + view_requests > 1) {
+		if (!addition) {
+			throw TransactionException("Iceberg %s cannot commit this transaction atomically because it has "
+			                           "multiple pending catalog write requests",
+			                           Name());
+		}
+		if (table_requests > 1) {
+			throw TransactionException("Iceberg %s cannot commit this transaction atomically because it mixes "
+			                           "table updates with rename/drop requests",
+			                           Name());
+		}
+		if (view_requests) {
+			throw TransactionException("Iceberg %s cannot commit view changes atomically with other catalog "
+			                           "changes. Run each view create or drop in a separate transaction",
+			                           Name());
+		}
+		throw TransactionException("Iceberg %s cannot commit this transaction atomically because the namespace "
+		                           "operation requires a separate REST request",
+		                           Name());
+	}
+	if (updated_tables > 1 && !CanUseMultiTableCommit(changes)) {
+		throw TransactionException("Iceberg %s cannot commit this transaction atomically because it would "
+		                           "require multiple table commit requests without atomic multi-table commit support",
+		                           Name());
+	}
 }
 
 void IcebergRestBackend::Commit(ClientContext &context, IcebergCommitPlan &plan) {

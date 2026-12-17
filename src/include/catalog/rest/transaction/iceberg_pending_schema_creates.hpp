@@ -35,7 +35,6 @@ public:
 		return entry->second.entry.get();
 	}
 
-	//! Returns the pending entry, or nullptr if there is none; throws if it is a conflict for `on_conflict`
 	//! The entry of a pending create, shared; nullptr if 'name' isn't created by the transaction
 	shared_ptr<IcebergSchemaEntry> GetSharedEntry(const string &name) const {
 		auto entry = schemas.find(name);
@@ -44,6 +43,8 @@ public:
 		}
 		return entry->second.entry;
 	}
+
+	//! Returns the pending entry, or nullptr if there is none; throws if it is a conflict for `on_conflict`
 	optional_ptr<IcebergSchemaEntry> CheckPending(const string &name, OnCreateConflict on_conflict) const {
 		auto entry = GetEntry(name);
 		if (entry && on_conflict != OnCreateConflict::IGNORE_ON_CONFLICT) {
@@ -56,6 +57,17 @@ public:
 		D_ASSERT(!Contains(name));
 		D_ASSERT(on_conflict != OnCreateConflict::REPLACE_ON_CONFLICT);
 		schemas.emplace(name, IcebergPendingSchemaCreate {std::move(entry), on_conflict});
+	}
+
+	//! Removes the pending create of 'name', when the transaction drops the schema again. Its entry stays alive
+	//! until the transaction ends, since the statement that dropped it may still reference it.
+	void Remove(const string &name) {
+		auto entry = schemas.find(name);
+		if (entry == schemas.end()) {
+			return;
+		}
+		removed_entries.push_back(std::move(entry->second.entry));
+		schemas.erase(entry);
 	}
 
 	void OnNamespaceExists(const string &name) const {
@@ -80,6 +92,8 @@ private:
 
 private:
 	unordered_map<string, IcebergPendingSchemaCreate> schemas;
+	//! The entries of the creates the transaction undid
+	vector<shared_ptr<IcebergSchemaEntry>> removed_entries;
 };
 
 } // namespace duckdb

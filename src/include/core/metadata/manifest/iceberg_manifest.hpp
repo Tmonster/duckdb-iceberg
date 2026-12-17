@@ -10,6 +10,7 @@
 #include "duckdb/parallel/thread_context.hpp"
 #include "duckdb/common/insertion_order_preserving_map.hpp"
 
+#include "core/metadata/partition/iceberg_partition.hpp"
 #include "core/metadata/schema/iceberg_table_schema.hpp"
 #include "core/metadata/iceberg_table_metadata.hpp"
 #include "planning/snapshot/iceberg_snapshot_scan_info.hpp"
@@ -21,6 +22,8 @@ struct IcebergManifestFile;
 struct IcebergManifest;
 
 using sequence_number_t = int64_t;
+
+sequence_number_t RequireDataSequenceNumber(optional<sequence_number_t> sequence_number);
 
 enum class IcebergManifestEntryContentType : uint8_t { DATA = 0, POSITION_DELETES = 1, EQUALITY_DELETES = 2 };
 
@@ -52,32 +55,22 @@ struct IcebergExtendedPartitionInfo {
 	}
 };
 
-struct IcebergPartitionInfo {
-	//! The partition field_id
-	uint64_t field_id;
-	//! The actual partition value for this data file
-	Value value;
-
-	bool operator==(const IcebergPartitionInfo &other) const {
-		return field_id == other.field_id && value == other.value;
-	}
-	bool operator!=(const IcebergPartitionInfo &other) const {
-		return !(*this == other);
-	}
+//! Column metrics describe data rows (or deleted rows), including when aggregated on a manifest reference.
+struct IcebergFileMetrics {
+	unordered_map<int32_t, int64_t> value_counts;
+	unordered_map<int32_t, int64_t> null_value_counts;
+	unordered_map<int32_t, int64_t> nan_value_counts;
+	//! source_id -> blob
+	unordered_map<int32_t, Value> lower_bounds;
+	unordered_map<int32_t, Value> upper_bounds;
 };
 
-//! The partition a file belongs to: the per-field values, plus the spec they were produced with.
-//! Partition values are only meaningful together with their spec, so the two travel as a pair.
-struct IcebergPartition {
-	int32_t partition_spec_id = 0;
-	vector<IcebergPartitionInfo> fields;
-};
-
-struct IcebergDataFile {
+struct IcebergDataFile : public IcebergFileMetrics {
 public:
-	static map<idx_t, LogicalType> GetFieldIdToTypeMapping(const IcebergSnapshotScanInfo &snapshot_info,
+	static map<idx_t, LogicalType> GetFieldIdToTypeMapping(ClientContext &context,
+	                                                       const IcebergSnapshotScanInfo &snapshot_info,
 	                                                       const IcebergTableMetadata &metadata,
-	                                                       const unordered_set<int32_t> &partition_spec_ids);
+	                                                       const IcebergPartitionSpec &spec);
 	static LogicalType PartitionStructType(const map<idx_t, LogicalType> &partition_field_id_to_type);
 	static LogicalType GetType(const IcebergTableMetadata &metadata, const LogicalType &partition_type);
 	// Get extended partition info. A data_file struct stores partition info as
@@ -85,8 +78,10 @@ public:
 	// extended partition info returns extra information about these partitions
 	// like source column id, source type, transform, and partition value.
 	// Resolve source types in target_schema, falling back to historical schemas for dropped columns.
-	const vector<IcebergExtendedPartitionInfo> GetExtendedPartitionInfo(const IcebergTableMetadata &metadata,
-	                                                                    const IcebergTableSchema &target_schema) const;
+	const vector<IcebergExtendedPartitionInfo> GetExtendedPartitionInfo(ClientContext &context,
+	                                                                    const IcebergTableMetadata &metadata,
+	                                                                    const IcebergTableSchema &target_schema,
+	                                                                    const IcebergPartitionSpec &spec) const;
 
 public:
 	void SetFirstRowId(optional<int64_t> first_row_id);
@@ -109,14 +104,10 @@ public:
 
 	int64_t file_size_in_bytes;
 	unordered_map<int32_t, int64_t> column_sizes;
-	unordered_map<int32_t, int64_t> value_counts;
-	unordered_map<int32_t, int64_t> null_value_counts;
-	unordered_map<int32_t, int64_t> nan_value_counts;
-	//! source_id -> blob
-	unordered_map<int32_t, Value> lower_bounds;
-	unordered_map<int32_t, Value> upper_bounds;
 	vector<int32_t> equality_ids;
 	vector<int64_t> split_offsets;
+	//! An encrypted legacy file cannot be promoted to a readable V4 data-file entry.
+	bool has_key_metadata = false;
 
 	optional<int32_t> sort_order_id;
 
@@ -203,7 +194,7 @@ static constexpr const int32_t LOWER_BOUNDS_VALUE = 127;
 static constexpr const int32_t UPPER_BOUNDS = 128;
 static constexpr const int32_t UPPER_BOUNDS_KEY = 129;
 static constexpr const int32_t UPPER_BOUNDS_VALUE = 130;
-// static constexpr const int32_t KEY_METADATA = 131; // (optional)
+static constexpr const int32_t KEY_METADATA = 131;
 static constexpr const int32_t SPLIT_OFFSETS = 132;
 static constexpr const int32_t SPLIT_OFFSETS_ELEMENT = 133;
 static constexpr const int32_t EQUALITY_IDS = 135;

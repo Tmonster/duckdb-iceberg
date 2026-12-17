@@ -8,6 +8,8 @@
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "catalog/rest/catalog_entry/table/iceberg_table.hpp"
+#include "duckdb/common/multi_file/multi_file_states.hpp"
+#include "planning/iceberg_multi_file_list.hpp"
 #include "planning/snapshot/iceberg_scan_info.hpp"
 
 using namespace duckdb;
@@ -24,13 +26,18 @@ void Query(Connection &connection, const string &sql) {
 struct BoundScan {
 	BoundTableFunction function;
 	unique_ptr<FunctionData> data;
+
+	IcebergScanPlanner &Planner() {
+		return data->Cast<MultiFileBindData>().file_list->Cast<IcebergMultiFileList>().GetScanPlanner();
+	}
 };
 
 struct ScanSerializationTest {
 	ScanSerializationTest()
-	    : root(FileSystem::CreateLocal()->JoinPath(FileSystem::GetWorkingDirectory(), "duckdb_unittest_tempdir",
-	                                               "scan-api-" + UUID::ToString(UUID::GenerateRandomUUID()))),
-	      database(nullptr), connection(database) {
+	    : database(nullptr), root(FileSystem::GetLocal(*database.instance)
+	                                  .JoinPath(FileSystem::GetWorkingDirectory(), "duckdb_unittest_tempdir",
+	                                            "scan-api-" + UUID::ToString(UUID::GenerateRandomUUID()))),
+	      connection(database) {
 		Query(connection, "CALL iceberg_test_catalog_init('" + root + "')");
 		Query(connection, "ATTACH '' AS lake (TYPE ICEBERG, URI 'http://iceberg-mock.invalid', "
 		                  "AUTHORIZATION_TYPE 'none', ACCESS_DELEGATION_MODE 'none', STAGE_CREATE_TABLES true)");
@@ -43,12 +50,12 @@ struct ScanSerializationTest {
 
 	~ScanSerializationTest() {
 		connection.Query("ROLLBACK");
-		FileSystem::CreateLocal()->RemoveDirectory(root);
+		FileSystem::GetLocal(*database.instance).RemoveDirectory(root);
 	}
 
 	void StartQuery() {
 		auto &context = *connection.context;
-		MetaTransaction::Get(context).SetActiveQuery(DatabaseManager::Get(context).GetNewQueryNumber());
+		context.transaction.SetActiveQuery(DatabaseManager::Get(context).GetNewQueryNumber());
 	}
 
 	BoundScan Bind() {
@@ -86,8 +93,8 @@ struct ScanSerializationTest {
 		return Deserialize(original, stream, connection);
 	}
 
-	string root;
 	DuckDB database;
+	string root;
 	Connection connection;
 };
 
@@ -96,6 +103,14 @@ struct ScanSerializationTest {
 TEST_CASE("Iceberg scan callbacks preserve repeated copies without optimizer fallback", "[iceberg_serialization]") {
 	ScanSerializationTest test;
 	auto original = test.Bind();
+	SECTION("Ordinary read") {
+		REQUIRE_FALSE(original.Planner().Configuration().complete_delete_files);
+	}
+	SECTION("Row-delta target") {
+		original.Planner().RequireCompleteDeleteFiles();
+		original.Planner().RequireRowIds();
+		original.Planner().DisableServerSidePlanning();
+	}
 	auto &info = original.function.function_info->Cast<IcebergScanInfo>();
 	auto snapshot_id = info.snapshot_info.snapshot->snapshot_id;
 	MemoryStream stream;
@@ -107,6 +122,11 @@ TEST_CASE("Iceberg scan callbacks preserve repeated copies without optimizer fal
 		REQUIRE(copy_info.snapshot_info.snapshot->snapshot_id == snapshot_id);
 		REQUIRE(copy_info.snapshot_info.schema_id == info.snapshot_info.schema_id);
 		REQUIRE(copy_info.metadata.table_uuid == info.metadata.table_uuid);
+		const auto &config = scan->Planner().Configuration();
+		const auto &original_config = original.Planner().Configuration();
+		REQUIRE(config.complete_delete_files == original_config.complete_delete_files);
+		REQUIRE(config.row_ids_required == original_config.row_ids_required);
+		REQUIRE(config.server_side_planning_enabled == original_config.server_side_planning_enabled);
 		REQUIRE(scan->function.get_table_entry(scan->data.get()) ==
 		        original.function.get_table_entry(original.data.get()));
 	}
@@ -219,8 +239,7 @@ TEST_CASE("Iceberg scan serialization rejects reuse outside its binding statemen
 		Connection other(test.database);
 		Query(other, "BEGIN");
 		// Matching a query number is insufficient: the transaction identity must also match.
-		MetaTransaction::Get(*other.context)
-		    .SetActiveQuery(MetaTransaction::Get(*test.connection.context).GetActiveQuery());
+		other.context->transaction.SetActiveQuery(test.connection.context->transaction.GetActiveQuery());
 		REQUIRE_THROWS_WITH(test.Deserialize(original, stream, other),
 		                    Catch::Contains("within the statement that bound the scan"));
 		Query(other, "ROLLBACK");

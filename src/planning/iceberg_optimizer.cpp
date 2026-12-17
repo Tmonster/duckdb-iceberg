@@ -44,11 +44,10 @@ static optional_ptr<IcebergMultiFileList> TryGetIcebergFileList(LogicalGet &get)
 }
 
 static void IcebergLateMaterializationFilterPushdown(ClientContext &context, LogicalGet &get,
-                                                     optional_ptr<const FunctionData> bind_data,
+                                                     optional_ptr<const FunctionData>,
                                                      vector<unique_ptr<Expression>> &filters) {
-	// like the core's multi file pushdown: the filters change the scan's own (copy on write) bind data
 	auto &data = get.bind_data.write().Cast<MultiFileBindData>();
-	MultiFilePushdownInfo info(get.table_index, get.names, get.GetColumnIds(), get.extra_info);
+	MultiFilePushdownInfo info(get.table_index, data.names, get.GetColumnIds(), get.extra_info);
 	auto new_list =
 	    data.multi_file_reader->ComplexFilterPushdown(context, *data.file_list, data.file_options, info, filters);
 	if (new_list) {

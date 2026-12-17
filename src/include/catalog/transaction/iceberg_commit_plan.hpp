@@ -15,12 +15,11 @@
 namespace duckdb {
 
 class IcebergTransaction;
-struct IcebergTable;
 
 //! One commit attempt of one or more tables, staged against their current metadata
 struct IcebergStagedCommit {
 	vector<IcebergTableChange> changes;
-	unordered_set<string> table_keys;
+	unordered_set<IcebergEntryId, IcebergEntryIdHash> table_ids;
 	//! The manifests and manifest lists this attempt wrote
 	vector<string> written_files;
 	bool retryable = false;
@@ -29,14 +28,9 @@ struct IcebergStagedCommit {
 
 //! A table a backend published ahead of the commit, and the generation it published
 struct IcebergCreatedTableRecord {
-	string table_key;
 	IcebergEntryId id;
 	shared_ptr<const IcebergLoadedTable> created;
 };
-
-//! The one table change a transaction can make besides creating tables: an update of one or more tables, a drop or
-//! a rename
-enum class IcebergTableChangeKind : uint8_t { NONE, UPDATE, DROP, RENAME };
 
 //! What a transaction publishes at commit, as a backend sees it. The plan reads the transaction; the backend calls
 //! the On...() methods after it published a change, so the catalog's in-memory state (schema set, table sets, the
@@ -44,13 +38,19 @@ enum class IcebergTableChangeKind : uint8_t { NONE, UPDATE, DROP, RENAME };
 //! requirements and updates; it is independent of how the backend publishes them.
 class IcebergCommitPlan {
 public:
-	explicit IcebergCommitPlan(IcebergTransaction &transaction);
+	IcebergCommitPlan(IcebergTransaction &transaction, const IcebergCommitChanges &changes);
+
+	const IcebergCommitChanges changes;
 
 public:
 	//===--------------------------------------------------------------------===//
 	// Namespaces
 	//===--------------------------------------------------------------------===//
 	vector<IcebergNamespace> CreatedNamespaces() const;
+	//! Throws if the namespace at 'index' of CreatedNamespaces existing already conflicts with its CREATE SCHEMA (no
+	//! IF NOT EXISTS). A backend that can check before it publishes anything calls this first, so the commit fails as a
+	//! whole.
+	void CheckNamespaceCreate(idx_t index, bool already_exists) const;
 	//! The namespace at 'index' of CreatedNamespaces was created, or existed already
 	void OnNamespaceCreated(idx_t index, bool already_existed);
 	vector<IcebergNamespacePropertyUpdate> NamespacePropertyUpdates() const;
@@ -61,16 +61,14 @@ public:
 	//===--------------------------------------------------------------------===//
 	// Tables
 	//===--------------------------------------------------------------------===//
-	IcebergTableChangeKind TableChangeKind() const;
 	//! Whether there is a table with changes to commit (UPDATE)
 	bool HasTableUpdates() const;
-	//! Whether the updated tables can be published by one atomic multi-table commit (UPDATE)
-	bool CanCommitTablesAtomically() const;
+	//! A table replacement removes a current snapshot without writing its successor.
+	bool ReplacesTableWithoutNewSnapshot() const;
 	//! Stages one attempt of every updated table. Returns false if there is nothing to commit (UPDATE)
 	bool StageTables(ClientContext &context, IcebergStagedCommit &staged);
-	//! Stages one attempt of the one updated table. Returns false if there is nothing to commit (UPDATE)
-	bool StageTable(ClientContext &context, IcebergStagedCommit &staged);
-	void OnTablesUpdated();
+	//! The updated tables were published: removes the files of the snapshots they expired
+	void OnTablesUpdated(ClientContext &context);
 	//! The dropped table (DROP)
 	IcebergEntryId DroppedTable() const;
 	void OnTableDropped(ClientContext &context);
@@ -86,7 +84,7 @@ public:
 	//===--------------------------------------------------------------------===//
 	vector<IcebergEntryId> DroppedViews() const;
 	void OnViewsDropped();
-	vector<IcebergNewView> CreatedViews(ClientContext &context) const;
+	vector<IcebergNewView> CreatedViews() const;
 	void OnViewsCreated();
 
 	//===--------------------------------------------------------------------===//
@@ -94,8 +92,10 @@ public:
 	//===--------------------------------------------------------------------===//
 	//! Removes the files of a definitely failed attempt, if the backend allows deleting written files
 	void RemoveWrittenFiles(ClientContext &context, const vector<string> &paths);
+	//! False during staging or after rejection, unknown during submission, true after acceptance.
+	optional<bool> &TableUpdatePublished();
 	//! Reloads the tables of a conflicting attempt, before they are staged again
-	void RefreshForRetry(ClientContext &context, const unordered_set<string> &table_keys);
+	void RefreshForRetry(ClientContext &context, const unordered_set<IcebergEntryId, IcebergEntryIdHash> &table_ids);
 	//! The changes may have been published: keep the written files and the created tables
 	void MarkOutcomeUnknown();
 
@@ -111,9 +111,6 @@ private:
 	IcebergTransaction &transaction;
 	vector<PlannedNamespace> created_namespaces;
 	vector<PlannedNamespace> dropped_namespaces;
-	//! The one updated table of a single-table commit, resolved on the first attempt
-	optional_ptr<IcebergTable> single_table;
-	bool single_table_resolved = false;
 };
 
 //! Retries a commit whose attempts fail with a CONFLICT, which the spec defines as "nothing was published": up to
@@ -121,13 +118,10 @@ private:
 //! rebased. Each attempt is staged again, against the reloaded tables. Shared by every backend.
 class IcebergCommitRetryLoop {
 public:
-	//! Stages an attempt; returns false if there is nothing to commit
-	using StageFunction = std::function<bool(IcebergStagedCommit &staged)>;
-	//! Publishes an attempt; returns the error if it failed
+	//! Prepare the request, reset plan.TableUpdatePublished() immediately before sending, and return any error.
 	using PublishFunction = std::function<optional<IcebergCatalogError>(IcebergStagedCommit &staged)>;
 
-	static void Run(ClientContext &context, IcebergCommitPlan &plan, const StageFunction &stage,
-	                const PublishFunction &publish);
+	static void Run(ClientContext &context, IcebergCommitPlan &plan, const PublishFunction &publish);
 };
 
 } // namespace duckdb

@@ -1,4 +1,5 @@
 #include "planning/metadata_io/avro/iceberg_avro_multi_file_list.hpp"
+#include "common/iceberg_utils.hpp"
 #include "core/metadata/manifest/iceberg_manifest.hpp"
 
 namespace duckdb {
@@ -18,12 +19,15 @@ IcebergManifestListScanInfo::IcebergManifestListScanInfo(const IcebergTableMetad
 IcebergManifestListScanInfo::~IcebergManifestListScanInfo() {
 }
 
-IcebergManifestFileScanInfo::IcebergManifestFileScanInfo(
-    const IcebergTableMetadata &metadata, const IcebergSnapshotScanInfo &snapshot_info,
-    vector<IcebergManifestListEntry> &manifest_files, const IcebergOptions &options, FileSystem &fs,
-    const string &iceberg_path, optional_ptr<ManifestEntryReadState> read_state, vector<idx_t> manifest_indexes_p)
+IcebergManifestFileScanInfo::IcebergManifestFileScanInfo(ClientContext &context, const IcebergTableMetadata &metadata,
+                                                         const IcebergSnapshotScanInfo &snapshot_info,
+                                                         vector<IcebergManifestListEntry> &manifest_files,
+                                                         const IcebergOptions &options, FileSystem &fs,
+                                                         const string &iceberg_path,
+                                                         optional_ptr<ManifestEntryReadState> read_state,
+                                                         vector<idx_t> manifest_indexes_p, bool project_file_paths)
     : IcebergAvroScanInfo(TYPE, metadata, snapshot_info), manifest_files(manifest_files), options(options), fs(fs),
-      iceberg_path(iceberg_path), read_state(read_state) {
+      iceberg_path(iceberg_path), project_file_paths(project_file_paths), read_state(read_state) {
 	if (manifest_indexes_p.empty()) {
 		manifest_indexes_p.reserve(manifest_files.size());
 		for (idx_t manifest_idx = 0; manifest_idx < manifest_files.size(); manifest_idx++) {
@@ -35,24 +39,63 @@ IcebergManifestFileScanInfo::IcebergManifestFileScanInfo(
 	for (idx_t manifest_idx = 0; manifest_idx < manifest_files.size(); manifest_idx++) {
 		manifest_locks.push_back(make_uniq<mutex>());
 	}
+	if (project_file_paths) {
+		return;
+	}
 	unordered_set<int32_t> partition_spec_ids;
+	bool needs_all_specs = snapshot_info.snapshot && !snapshot_info.snapshot->manifests.empty();
 	for (auto manifest_idx : manifest_indexes) {
 		if (manifest_idx >= manifest_files.size()) {
 			throw InternalException("Manifest selection index %llu is out of bounds", manifest_idx);
 		}
 		auto &manifest_list_entry = manifest_files[manifest_idx];
 		auto &manifest = manifest_list_entry.GetFile();
-		partition_spec_ids.insert(manifest.partition_spec_id);
+		if (manifest.root_reference && manifest.partition_spec_id == IcebergPartitionSpec::NO_SPEC_ID) {
+			needs_all_specs = true;
+		} else {
+			partition_spec_ids.insert(manifest.partition_spec_id);
+		}
 	}
-	//! The schema of a manifest is affected by the 'partition_spec_id' of the 'manifest_file',
-	//! because the 'partition' struct has a field for every partition field in that partition spec.
-
-	//! Since we are now reading *all* manifests in one reader, we have to merge these schemas,
-	//! and to do that we create a map of all relevant partition fields
-	partition_field_id_to_type = IcebergDataFile::GetFieldIdToTypeMapping(snapshot_info, metadata, partition_spec_ids);
+	// Bare paths and root entries without a spec ID get their spec from the Avro header.
+	if (needs_all_specs) {
+		for (auto &spec : metadata.partition_specs) {
+			partition_spec_ids.insert(spec.first);
+		}
+	}
+	for (auto spec_id : partition_spec_ids) {
+		auto spec = metadata.FindPartitionSpecById(spec_id);
+		if (!spec) {
+			throw InvalidConfigurationException(
+			    "Manifest refers to partition spec %d, which is not in the table's partition-specs", spec_id);
+		}
+		auto types = IcebergDataFile::GetFieldIdToTypeMapping(context, snapshot_info, metadata, *spec);
+		for (auto &field : types) {
+			auto entry = partition_field_id_to_type.emplace(field);
+			if (!entry.second && entry.first->second != field.second) {
+				entry.first->second = LogicalType::VARIANT();
+			}
+		}
+		partition_types_by_spec.emplace(spec_id, std::move(types));
+	}
 }
 
 IcebergManifestFileScanInfo::~IcebergManifestFileScanInfo() {
+}
+
+string IcebergManifestFileScanInfo::GetManifestPath(idx_t manifest_index) const {
+	auto &file = manifest_files[manifest_index].GetFile();
+	return options.allow_moved_paths && !file.root_reference
+	           ? IcebergUtils::GetFullPath(iceberg_path, file.manifest_path, fs)
+	           : file.manifest_path;
+}
+
+void IcebergManifestFileScanInfo::SetManifestMetadata(idx_t manifest_index, IcebergManifestMetadata header) {
+	auto &manifest = manifest_files[manifest_index];
+	if (snapshot_info.snapshot && !snapshot_info.snapshot->manifests.empty()) {
+		// LoadManifestFiles used the default spec as a placeholder for this bare path.
+		manifest.GetManifest().partition_spec_id = header.partition_spec_id;
+	}
+	manifest.manifest_metadata.emplace(std::move(header));
 }
 
 idx_t IcebergManifestFileScanInfo::GetManifestIndex(idx_t scan_index) const {
@@ -75,11 +118,10 @@ void IcebergManifestFileScanInfo::PublishEntries(idx_t manifest_index, vector<Ic
 	auto &manifest_entries = manifest_file.GetOrCreateManifestEntries();
 	idx_t start_index = manifest_entries.size();
 	if (read_state) {
-		//! Streaming consumers retain references into this vector after publication. AvroScan
-		//! reserves the exact manifest-list file count for selected misses, so exceeding the
-		//! reserved capacity means the advertised count was wrong; appending would invalidate those
-		//! references.
+		//! Streaming consumers retain references into this vector. AvroScan reserved the declared count
+		//! for this cache miss before publishing any entries.
 		if (entries.size() > manifest_entries.capacity() - manifest_entries.size()) {
+			manifest_file.GetFile().ValidateRootEntryCount(start_index + entries.size());
 			throw InvalidConfigurationException("Manifest '%s' contains more entries than its manifest-list counts",
 			                                    manifest_file.GetFile().manifest_path);
 		}
@@ -88,7 +130,7 @@ void IcebergManifestFileScanInfo::PublishEntries(idx_t manifest_index, vector<Ic
 		manifest_entries.push_back(std::move(entry));
 	}
 	if (read_state) {
-		read_state->PushBatch(ManifestReadBatch(manifest_index, start_index, manifest_entries.size()));
+		read_state->PushBatch({manifest_index, start_index, manifest_entries.size()});
 	}
 }
 

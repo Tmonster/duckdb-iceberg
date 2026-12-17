@@ -1,4 +1,5 @@
 #define CATCH_CONFIG_RUNNER
+#include "duckdb/main/context.hpp"
 #include "catch.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/bswap.hpp"
@@ -7,20 +8,29 @@
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/storage/table/row_group_order_options.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
+#include "catalog/rest/api/iceberg_expression.hpp"
+#include "catalog/rest/api/iceberg_scan_planning.hpp"
 #include "catalog/rest/catalog_entry/table/iceberg_table_schema_version.hpp"
+#include "catalog/rest/iceberg_catalog.hpp"
+#include "catalog/rest/iceberg_rest_backend.hpp"
 #include "core/deletes/iceberg_deletion_vector.hpp"
 #include "core/expression/iceberg_value.hpp"
+#include "core/metadata/manifest/iceberg_root_manifest.hpp"
 #include "function/scan_planning/iceberg_row_filter.hpp"
 #include "planning/deletes/iceberg_delete_file_scanner.hpp"
+#include "planning/iceberg_manifest_read_state.hpp"
 #include "planning/iceberg_multi_file_list.hpp"
-#include "planning/metadata_io/avro/iceberg_manifest_cache.hpp"
+#include "planning/metadata_io/iceberg_manifest_cache.hpp"
 #include "planning/metadata_io/avro/avro_scan.hpp"
 #include "planning/metadata_io/manifest/iceberg_manifest_reader.hpp"
 #include "planning/metadata_io/manifest_list/bound_iceberg_manifest_list_entry.hpp"
+#include "planning/metadata_io/parquet/parquet_manifest_reader.hpp"
 #include "planning/scan_order/iceberg_scan_order.hpp"
 
 #include <future>
@@ -114,7 +124,7 @@ IcebergTableFilters Filters(ClientContext &context, const LogicalType &schema, c
 	auto filters = IcebergRowFilter::TableFilters(context, *expression, columns, always_false);
 	REQUIRE_FALSE(always_false);
 	IcebergTableFilters result;
-	for (auto &entry : filters) {
+	for (auto &entry : filters.ColumnFilters()) {
 		result.PushFilter(columns[entry.GetIndex().GetIndex()],
 		                  ExpressionFilter::GetExpressionFilter(entry.Filter(), "planning test").Copy());
 	}
@@ -123,9 +133,10 @@ IcebergTableFilters Filters(ClientContext &context, const LogicalType &schema, c
 
 struct PlanningTest {
 	PlanningTest()
-	    : root(FileSystem::CreateLocal()->JoinPath(FileSystem::GetWorkingDirectory(), "duckdb_unittest_tempdir",
-	                                               "planning-api-" + UUID::ToString(UUID::GenerateRandomUUID()))),
-	      database(nullptr), connection(database) {
+	    : database(nullptr), root(FileSystem::GetLocal(*database.instance)
+	                                  .JoinPath(FileSystem::GetWorkingDirectory(), "duckdb_unittest_tempdir",
+	                                            "planning-api-" + UUID::ToString(UUID::GenerateRandomUUID()))),
+	      connection(database) {
 		Query(connection, "CALL iceberg_test_catalog_init('" + root + "')");
 		Query(connection, "ATTACH '' AS lake (TYPE ICEBERG, URI 'http://iceberg-mock.invalid', "
 		                  "AUTHORIZATION_TYPE 'none', ACCESS_DELEGATION_MODE 'none', STAGE_CREATE_TABLES true)");
@@ -135,13 +146,13 @@ struct PlanningTest {
 
 	~PlanningTest() {
 		connection.Query("ROLLBACK");
-		FileSystem::CreateLocal()->RemoveDirectory(root);
+		FileSystem::GetLocal(*database.instance).RemoveDirectory(root);
 	}
 
 	unique_ptr<FunctionData> Bind() {
 		Query(connection, "BEGIN");
 		auto &context = *connection.context;
-		MetaTransaction::Get(context).SetActiveQuery(DatabaseManager::Get(context).GetNewQueryNumber());
+		context.transaction.SetActiveQuery(DatabaseManager::Get(context).GetNewQueryNumber());
 		EntryLookupInfo lookup(CatalogType::TABLE_ENTRY,
 		                       QualifiedName(Identifier("lake"), Identifier("default"), Identifier("t")));
 		auto &entry = Catalog::GetEntry(context, lookup).Cast<IcebergTableSchemaVersion>();
@@ -150,12 +161,43 @@ struct PlanningTest {
 		return data;
 	}
 
-	string root;
 	DuckDB database;
+	string root;
 	Connection connection;
 };
 
 } // namespace
+
+TEST_CASE("Iceberg server scan planning propagates internal request errors", "[iceberg_planning]") {
+	struct FailingPlanRequest : IcebergAuthorization {
+		using IcebergAuthorization::IcebergAuthorization;
+
+		unique_ptr<HTTPResponse> Request(RequestType, ClientContext &, const IRCEndpointBuilder &endpoint,
+		                                 HTTPHeaders &, const string &) override {
+			// Errors transported through ErrorData keep their type on a generic DuckDB Exception.
+			ErrorData(ExceptionType::INTERNAL, "Injected request failure at " + endpoint.GetURLEncoded()).Throw();
+		}
+	};
+
+	PlanningTest test;
+	Query(test.connection, "CREATE TABLE lake.default.t AS SELECT 1 AS id");
+	Query(test.connection, "SET iceberg_use_server_side_scan_planning=true");
+	auto bound = test.Bind();
+	auto &planner = bound->Cast<MultiFileBindData>().file_list->Cast<IcebergMultiFileList>().GetScanPlanner();
+	auto &catalog = Catalog::GetCatalog(*test.connection.context, Identifier("lake")).Cast<IcebergCatalog>();
+	auto &rest = IcebergRestBackend::Get(catalog);
+	rest.supported_urls.insert(IcebergServerSideScanPlanning::PLAN_ENDPOINT);
+	rest.auth_handler = make_uniq<FailingPlanRequest>(catalog.GetAttached(), IcebergAuthorizationType::NONE);
+
+	try {
+		planner.GetScanTask(0);
+		FAIL("Scan planning swallowed the internal request error");
+	} catch (const Exception &ex) {
+		ErrorData error(ex);
+		REQUIRE(error.Type() == ExceptionType::INTERNAL);
+		REQUIRE(StringUtil::EndsWith(error.RawMessage(), "/namespaces/default/tables/t/plan"));
+	}
+}
 
 TEST_CASE("Iceberg scan order requires known zero NaN counts to prune floating-point files", "[iceberg_planning]") {
 	DuckDB database(nullptr);
@@ -172,13 +214,13 @@ TEST_CASE("Iceberg scan order requires known zero NaN counts to prune floating-p
 
 		IcebergManifestListEntry manifest(
 		    IcebergManifestFile("manifest.avro", 0, 1, IcebergManifest(0, IcebergManifestContentType::DATA, 1)));
-		BoundIcebergManifestListEntry binding(0, manifest, IcebergRowLineageMode::NONE);
+		BoundIcebergManifestListEntry binding(manifest, IcebergRowLineageMode::NONE);
 
 		// Missing NaN counts are distinct from an explicit zero. Bounds omit NaNs in either case.
 		for (int64_t nan_count : {-1, 0, 1}) {
 			CAPTURE(nan_count);
-			vector<IcebergManifestEntry> files(3);
-			vector<BoundIcebergManifestEntry> entries;
+			auto &files = manifest.manifest_entries.emplace(3);
+			vector<IcebergResolvedDataFile> entries;
 			for (idx_t i = 0; i < files.size(); i++) {
 				auto &file = files[i].data_file;
 				files[i].status = IcebergManifestEntryStatusType::ADDED;
@@ -194,7 +236,7 @@ TEST_CASE("Iceberg scan order requires known zero NaN counts to prune floating-p
 				if (nan_count >= 0) {
 					file.nan_value_counts[17] = nan_count;
 				}
-				entries.push_back(binding.BindEntry(files[i]));
+				entries.push_back(binding.BindEntry(i));
 			}
 
 			IcebergScanOrder order;
@@ -203,14 +245,14 @@ TEST_CASE("Iceberg scan order requires known zero NaN counts to prune floating-p
 			order.Apply(*connection.context, schema, false, entries);
 			if (nan_count == 0) {
 				REQUIRE(entries.size() == 1);
-				REQUIRE(&entries[0].entry == &files[2]);
+				REQUIRE(&entries[0].file == &files[2].data_file);
 			} else {
 				// Every file can contain a NaN tied for first place, with an unknown secondary sort key.
 				REQUIRE(entries.size() == files.size());
 				for (auto &file : files) {
 					bool retained = false;
 					for (auto &entry : entries) {
-						retained |= &entry.entry == &file;
+						retained |= &entry.file == &file.data_file;
 					}
 					REQUIRE(retained);
 				}
@@ -235,12 +277,12 @@ TEST_CASE("Iceberg scan order keeps a file with an unknown NaN count and skips d
 
 		IcebergManifestListEntry manifest(
 		    IcebergManifestFile("manifest.avro", 0, 1, IcebergManifest(0, IcebergManifestContentType::DATA, 1)));
-		BoundIcebergManifestListEntry binding(0, manifest, IcebergRowLineageMode::NONE);
+		BoundIcebergManifestListEntry binding(manifest, IcebergRowLineageMode::NONE);
 
 		// Bounds [1, 1], [2, 2], [3, 3] and [4, 4]. Only file 1 has no NaN count, so it can hold NaN.
-		vector<IcebergManifestEntry> files(4);
+		auto &files = manifest.manifest_entries.emplace(4);
 		auto apply = [&](OrderByStatistics order_by, OrderType order_type, idx_t limit) {
-			vector<BoundIcebergManifestEntry> entries;
+			vector<IcebergResolvedDataFile> entries;
 			for (idx_t i = 0; i < files.size(); i++) {
 				auto &file = files[i].data_file;
 				files[i].status = IcebergManifestEntryStatusType::ADDED;
@@ -256,7 +298,7 @@ TEST_CASE("Iceberg scan order keeps a file with an unknown NaN count and skips d
 				if (i != 1) {
 					file.nan_value_counts[17] = 0;
 				}
-				entries.push_back(binding.BindEntry(files[i]));
+				entries.push_back(binding.BindEntry(i));
 			}
 			IcebergScanOrder order;
 			order.Set(make_uniq<RowGroupOrderOptions>(StorageIndex(0), order_by, order_type,
@@ -265,7 +307,7 @@ TEST_CASE("Iceberg scan order keeps a file with an unknown NaN count and skips d
 			vector<bool> retained(files.size(), false);
 			for (auto &entry : entries) {
 				for (idx_t i = 0; i < files.size(); i++) {
-					retained[i] = retained[i] || &entry.entry == &files[i];
+					retained[i] = retained[i] || &entry.file == &files[i].data_file;
 				}
 			}
 			return retained;
@@ -445,6 +487,129 @@ TEST_CASE("Iceberg concurrent nested filter lookups retain extracted and missing
 	Query(connection, "COMMIT");
 }
 
+TEST_CASE("Iceberg cursors borrow the same manifest batch across appends", "[iceberg_planning]") {
+	ManifestEntryReadState state;
+	IcebergDataFile original_file;
+	vector<IcebergResolvedDataFile> files {{original_file, 0, 1, 0, IcebergRowLineageMode::COMMITTED, true}};
+	state.InitializeParquetManifests(1024, 1);
+	state.PushParquetFiles(0, files);
+
+	IcebergDataViewCursor first;
+	REQUIRE(state.TryReadBatch(first));
+	for (idx_t i = 0; i < 1024; i++) {
+		state.PushBatch({i, 0, 1});
+	}
+	IcebergDataViewCursor replay;
+	REQUIRE(state.TryReadBatch(replay));
+	REQUIRE(replay.current_batch.get() == first.current_batch.get());
+	REQUIRE(replay.current_batch->manifest_idx == 1024);
+	REQUIRE(replay.parquet_files.get() == first.parquet_files.get());
+	REQUIRE(&replay.parquet_files->front().file == &original_file);
+}
+
+TEST_CASE("V4 manifest bounds are inclusive and only tight counts exclude NULL or NaN", "[iceberg_planning]") {
+	DuckDB database(nullptr);
+	Connection connection(database);
+	connection.BeginTransaction();
+	IcebergTableSchema schema;
+	auto column = make_uniq<IcebergColumnDefinition>();
+	column->id = 17;
+	column->name = "x";
+	column->type = LogicalType::DOUBLE;
+	column->required = false;
+	schema.columns.push_back(std::move(column));
+	IcebergTableMetadata metadata(IcebergTableMetadataSchemas {});
+	IcebergDataManifestRef ref;
+	ref.record_count = 1;
+	ref.manifest_info.existing_files_count = 1;
+	auto matches = [&](const string &predicate) {
+		auto filters = Filters(*connection.context, LogicalType::STRUCT({{"x", LogicalType::DOUBLE}}), predicate);
+		return IcebergFilePruner(*connection.context, metadata, schema, filters).ManifestMatchesFilter(ref);
+	};
+	CHECK(matches("x = 9"));
+	auto &stats = ref.content_stats.emplace()[17];
+	stats.lower_bound = Value::DOUBLE(2);
+	stats.upper_bound = Value::DOUBLE(4);
+	stats.null_value_count = 0;
+	stats.nan_value_count = 0;
+	for (auto tight : {optional<bool>(), optional<bool>(false), optional<bool>(true)}) {
+		ref.tight_stats = tight;
+		CHECK(matches("x = 4"));
+		CHECK_FALSE(matches("x = 9"));
+		CHECK(matches("x IS NULL") == !tight.value_or(false));
+		CHECK(matches("x > 4") == !tight.value_or(false));
+	}
+	stats.nan_value_count.reset();
+	stats.null_value_count.reset();
+	CHECK(matches("x > 4"));
+	CHECK(matches("x IS NULL"));
+	// Bounds with a different physical type are unknown under this read schema.
+	stats.lower_bound = Value(2);
+	stats.upper_bound = Value(4);
+	CHECK(matches("x = 9"));
+	// The manifest tracks one file, which contains 50 rows of NULLs.
+	stats.lower_bound = stats.upper_bound = Value();
+	stats.value_count = stats.null_value_count = 50;
+	CHECK_FALSE(matches("x IS NOT NULL"));
+	CHECK(matches("x IS NULL"));
+}
+
+TEST_CASE("Iceberg data file batches preserve inheritance across batches and views", "[iceberg_planning]") {
+	DuckDB database(nullptr);
+	Connection connection(database);
+	IcebergTableMetadata metadata(IcebergTableMetadataSchemas {});
+	IcebergServerSideScanPlan plan;
+	plan.data_manifests.emplace_back(
+	    IcebergManifestFile("pruned.avro", 0, 1, IcebergManifest(0, IcebergManifestContentType::DATA, 1)));
+	plan.data_manifests.back().GetOrCreateManifestEntries().resize(1);
+	IcebergManifest manifest(3, IcebergManifestContentType::DATA, 17);
+	manifest.first_row_id = 100;
+	plan.data_manifests.emplace_back(IcebergManifestFile("manifest.avro", 0, 1, std::move(manifest)));
+	auto &entries = plan.data_manifests.back().GetOrCreateManifestEntries();
+	entries.resize(STANDARD_VECTOR_SIZE + 1);
+	for (auto &entry : entries) {
+		entry.status = IcebergManifestEntryStatusType::ADDED;
+		entry.data_file.record_count = 2;
+	}
+	entries[0].status = IcebergManifestEntryStatusType::DELETED;
+	entries[1].data_file.SetFirstRowId(20);
+	entries[1].SetSequenceNumber(5);
+
+	ServerSideScanPlanProvider provider(std::move(plan), metadata, *connection.context);
+	auto create_view = [&] {
+		IcebergDataFileScan scan;
+		for (auto &source : provider.DataManifests()) {
+			scan.manifests.emplace_back(source);
+		}
+		scan.matching_manifests = {false, true};
+		return scan;
+	};
+	auto first = create_view();
+	auto second = create_view();
+	provider.StartDataManifestScan(first.matching_manifests, 0);
+	for (auto view : {&first, &second}) {
+		provider.GetDataFileBatch(*view);
+		REQUIRE(view->files.size() == STANDARD_VECTOR_SIZE);
+		REQUIRE_FALSE(view->files[0].is_live);
+		REQUIRE_FALSE(view->files[0].sequence_number);
+		REQUIRE(view->files[1].first_row_id == 20);
+		REQUIRE(view->files[1].sequence_number == 5);
+		REQUIRE(view->files[2].first_row_id == 100);
+	}
+	for (auto view : {&second, &first}) {
+		provider.GetDataFileBatch(*view);
+		REQUIRE(view->files.size() == 1);
+		auto &last = view->files[0];
+		REQUIRE(&last.file == &provider.DataManifests().back().GetManifestEntries().back().data_file);
+		REQUIRE(last.is_live);
+		REQUIRE(last.first_row_id == 100 + 2 * (STANDARD_VECTOR_SIZE - 2));
+		REQUIRE(last.partition_spec_id == 3);
+		REQUIRE(last.sequence_number == 17);
+		provider.GetDataFileBatch(*view);
+		REQUIRE(view->files.empty());
+	}
+}
+
 TEST_CASE("Iceberg filtered views recompute delete predicates on a shared provider", "[iceberg_planning]") {
 	PlanningTest test;
 	// Equality writes are optional in production builds.
@@ -534,65 +699,40 @@ IcebergPartitionSpec PartitionSpec() {
 
 } // namespace
 
-TEST_CASE("Iceberg delete loads retain owned file scope in their cache identity", "[iceberg_planning]") {
+TEST_CASE("Iceberg retires a position delete file only when all chunks reference one data file", "[iceberg_planning]") {
 	PlanningTest test;
 	auto &context = *test.connection.context;
 	auto &fs = FileSystem::GetFileSystem(context);
 	auto delete_path = fs.JoinPath(test.root, "positions.parquet");
-	const string data_path = "data.parquet";
-	Query(test.connection, "COPY (SELECT 'data.parquet' AS file_path, 1::BIGINT AS pos) TO '" + delete_path +
-	                           "' (FORMAT PARQUET, FIELD_IDS {file_path: 2147483546, pos: 2147483545})");
-	auto handle = fs.OpenFile(delete_path, FileFlags::FILE_FLAGS_READ);
-	vector<IcebergDeleteFile> descriptors;
-	{
-		auto file = DeleteEntry(0, Value(1)).data_file;
-		file.file_path = delete_path;
-		file.file_format = "parquet";
-		file.file_size_in_bytes = fs.GetFileSize(*handle);
-		file.content_offset = nullopt;
-		descriptors.emplace_back(file);
-		SetFilePathBounds(file, data_path, data_path);
-		descriptors.emplace_back(file);
-		file.lower_bounds[MultiFileReader::DELETE_FILE_PATH_FIELD_ID] = Value(LogicalType::BLOB);
-		descriptors.emplace_back(file);
-		SetFilePathBounds(file, data_path, data_path);
-		file.upper_bounds[MultiFileReader::DELETE_FILE_PATH_FIELD_ID] = Value(LogicalType::BLOB);
-		descriptors.emplace_back(file);
+	string last_target;
+	vector<IcebergFileIdentity> superseded;
+	SECTION("Single target across chunks") {
+		last_target = "a.parquet";
+		superseded.emplace_back(delete_path);
 	}
-	// Descriptors must remain usable after the manifest metadata is destroyed.
+	SECTION("The last row references another target") {
+		last_target = "b.parquet";
+	}
+	const idx_t count = STANDARD_VECTOR_SIZE + 1;
+	Query(test.connection, StringUtil::Format("COPY (SELECT CASE WHEN i = %llu THEN '%s' ELSE 'a.parquet' END AS "
+	                                          "file_path, i AS pos FROM range(%llu) t(i) ORDER BY i) TO '%s' "
+	                                          "(FORMAT PARQUET, FIELD_IDS {file_path: 2147483546, pos: 2147483545})",
+	                                          count - 1, last_target, count, delete_path));
+	IcebergDeleteFile file;
+	file.file_path = delete_path;
+	file.file_format = "parquet";
+	file.file_size_in_bytes = fs.GetFileSize(*fs.OpenFile(delete_path, FileFlags::FILE_FLAGS_READ));
+	file.record_count = count;
 	IcebergTableMetadata metadata {IcebergTableMetadataSchemas {}};
-	IcebergOptions options;
-	IcebergDeleteExecutionContext execution {context, fs, test.root, options, metadata};
+	IcebergDeleteExecutionContext execution {context, fs, test.root, false, metadata};
 	IcebergDeleteExecutionState state;
-	vector<idx_t> order;
-	SECTION("Unscoped before scoped") {
-		order = {0, 1, 0};
-	}
-	SECTION("Scoped before unscoped") {
-		order = {1, 0, 1};
-	}
-	SECTION("NULL lower bound before scoped") {
-		order = {2, 1, 2};
-	}
-	SECTION("NULL upper bound before scoped") {
-		order = {3, 1, 3};
-	}
 	Query(test.connection, "BEGIN");
-	MetaTransaction::Get(context).SetActiveQuery(DatabaseManager::Get(context).GetNewQueryNumber());
-	for (auto index : order) {
-		auto plan = state.ProcessDeletes(execution, data_path, {descriptors[index]});
-		REQUIRE(plan.positional_deletes);
-		auto positions = state.GetExistingPositionalDeleteData(data_path);
-		REQUIRE(positions);
-		set<idx_t> rows;
-		positions->ToSet(rows);
-		REQUIRE(rows == set<idx_t> {1});
-		vector<IcebergFileIdentity> superseded;
-		if (index == 1) {
-			superseded.emplace_back(delete_path);
-		}
-		REQUIRE(positions->source_files == superseded);
-	}
+	context.transaction.SetActiveQuery(DatabaseManager::Get(context).GetNewQueryNumber());
+	auto plan = state.ProcessDeletes(execution, "a.parquet", {file});
+	REQUIRE(plan.positional_deletes);
+	auto positions = state.GetExistingPositionalDeleteData("a.parquet");
+	REQUIRE(positions);
+	REQUIRE(positions->source_files == superseded);
 }
 
 TEST_CASE("Iceberg Puffin validation requires an explicit reference even with equal bounds", "[iceberg_planning]") {
@@ -603,8 +743,7 @@ TEST_CASE("Iceberg Puffin validation requires an explicit reference even with eq
 	const string table_path = "unused";
 	IcebergTableMetadata metadata {IcebergTableMetadataSchemas {}};
 	metadata.iceberg_version = 3;
-	IcebergOptions options;
-	IcebergDeleteExecutionContext execution {context, fs, table_path, options, metadata};
+	IcebergDeleteExecutionContext execution {context, fs, table_path, false, metadata};
 	auto file = DeleteEntry(0, Value(1)).data_file;
 	SetFilePathBounds(file, "data.parquet", "data.parquet");
 	IcebergDeleteScanEntry entry {IcebergDeleteFile(file), make_shared_ptr<IcebergDeleteFileLoadState>()};
@@ -645,6 +784,92 @@ TEST_CASE("Iceberg deletion vector blobs that are cut short or padded are refuse
 	Store<uint32_t>(BSwap(static_cast<uint32_t>(blob.size() - 2 * sizeof(uint32_t))), blob.data());
 	REQUIRE_THROWS_WITH(IcebergDeletionVectorData::FromBlob(file, blob.data(), blob.size()),
 	                    Catch::Matchers::Contains("4 bytes after its bitmaps"));
+}
+
+TEST_CASE("Iceberg deletion vectors keep exactly the rows they do not delete", "[iceberg_planning]") {
+	const uint64_t key_size = uint64_t(1) << 32;
+	auto data = make_shared_ptr<IcebergDeletionVectorData>(IcebergFileIdentity("data.parquet"));
+	//! Runs, single positions and both ends of a bitmap, and a key with no bitmap between two that have one
+	roaring::Roaring low;
+	low.addRange(100, 200);
+	for (uint32_t position : {0U, 2047U, 2048U, 4095U, 5000U, 0xFFFFFFFEU, 0xFFFFFFFFU}) {
+		low.add(position);
+	}
+	//! Chunks with more deleted positions than Filter reads at once: all of them, and every other one
+	const uint64_t dense_start = 10000;
+	const uint64_t alternating_start = 20000;
+	low.addRange(dense_start, dense_start + STANDARD_VECTOR_SIZE);
+	for (uint64_t row = alternating_start; row < alternating_start + STANDARD_VECTOR_SIZE; row += 2) {
+		low.add(static_cast<uint32_t>(row));
+	}
+	data->bitmaps.emplace(0, low);
+	data->bitmaps.emplace(2, roaring::Roaring {0, 1, 3});
+	auto deleted = [&](uint64_t row) {
+		auto entry = data->bitmaps.find(static_cast<int32_t>(row >> 32));
+		return entry != data->bitmaps.end() && entry->second.contains(static_cast<uint32_t>(row));
+	};
+	auto expected = [&](uint64_t start, idx_t count) {
+		vector<idx_t> kept;
+		for (idx_t i = 0; i < count; i++) {
+			if (!deleted(start + i)) {
+				kept.push_back(i);
+			}
+		}
+		return kept;
+	};
+	auto filtered = [](DeleteFilter &filter, uint64_t start, idx_t count) {
+		SelectionVector sel;
+		auto kept_count = filter.Filter(static_cast<row_t>(start), count, sel);
+		vector<idx_t> kept;
+		for (idx_t i = 0; i < kept_count; i++) {
+			kept.push_back(sel.get_index(i));
+		}
+		return kept;
+	};
+
+	vector<pair<uint64_t, idx_t>> ranges {{0, STANDARD_VECTOR_SIZE},
+	                                      {STANDARD_VECTOR_SIZE, STANDARD_VECTOR_SIZE},
+	                                      {90, 20},
+	                                      {150, 10},
+	                                      {4096, 1},
+	                                      {5000, 1},
+	                                      {6000, STANDARD_VECTOR_SIZE},
+	                                      {dense_start, STANDARD_VECTOR_SIZE},
+	                                      {dense_start - 100, STANDARD_VECTOR_SIZE},
+	                                      {alternating_start, STANDARD_VECTOR_SIZE},
+	                                      {alternating_start + 1, STANDARD_VECTOR_SIZE},
+	                                      {key_size - 1000, STANDARD_VECTOR_SIZE},
+	                                      {key_size - 1, 2},
+	                                      {2 * key_size - 5, 10},
+	                                      {2 * key_size + 2, 1},
+	                                      {3 * key_size - 1, 2}};
+	auto filter = data->ToFilter();
+	for (auto &range : ranges) {
+		INFO("rows " << range.first << " to " << range.first + range.second);
+		REQUIRE(filtered(*filter, range.first, range.second) == expected(range.first, range.second));
+	}
+	REQUIRE(filtered(*filter, dense_start, STANDARD_VECTOR_SIZE).empty());
+	REQUIRE(filtered(*filter, alternating_start, STANDARD_VECTOR_SIZE).size() == STANDARD_VECTOR_SIZE / 2);
+
+	//! Threads that share one filter, as the threads scanning one data file do, each get their own rows
+	vector<std::thread> threads;
+	atomic<idx_t> mismatches {0};
+	for (idx_t t = 0; t < 8; t++) {
+		threads.emplace_back([&, t]() {
+			for (idx_t round = 0; round < 200; round++) {
+				for (idx_t r = 0; r < ranges.size(); r++) {
+					auto &range = ranges[(r + t) % ranges.size()];
+					if (filtered(*filter, range.first, range.second) != expected(range.first, range.second)) {
+						mismatches++;
+					}
+				}
+			}
+		});
+	}
+	for (auto &thread : threads) {
+		thread.join();
+	}
+	REQUIRE(mismatches.load() == 0);
 }
 
 TEST_CASE("Iceberg delete candidate buckets preserve paths partitions and conservative fallbacks",
@@ -895,7 +1120,9 @@ TEST_CASE("Iceberg indexed candidates agree with exhaustive delete applicability
 					auto applies = [&](idx_t idx) {
 						IcebergEqualityDeleteBounds bounds;
 						return pruner.DeleteFileMatchesDataFile(
-						    delete_manifest, index.Entries()[idx], data_manifest, data_entry,
+						    index.Entries()[idx].data_file, delete_spec_id,
+						    index.Entries()[idx].TryGetSequenceNumber(delete_manifest), data_entry.data_file,
+						    data_spec_id, data_entry.TryGetSequenceNumber(data_manifest),
 						    IcebergFilePruner::PartitionValueMap(data_entry.data_file), &bounds);
 					};
 					for (idx_t i = 0; i < index.Entries().size(); i++) {
@@ -911,6 +1138,136 @@ TEST_CASE("Iceberg indexed candidates agree with exhaustive delete applicability
 					REQUIRE(indexed == exhaustive);
 				}
 			}
+		}
+	}
+}
+
+TEST_CASE("All-NULL equality deletes require evidence before pruning a data file without bounds",
+          "[iceberg_planning]") {
+	PlanningTest test;
+	Query(test.connection, "CREATE TABLE lake.default.t (group_id INTEGER, id INTEGER)");
+	auto bound = test.Bind();
+	auto &planner = bound->Cast<MultiFileBindData>().file_list->Cast<IcebergMultiFileList>().GetScanPlanner();
+	auto &schema = planner.GetSchema();
+	auto field_id = schema.columns[1]->id;
+	IcebergTableFilters filters;
+	IcebergFilePruner pruner(*test.connection.context, planner.GetMetadata(), schema, filters);
+	IcebergManifest data_manifest(0, IcebergManifestContentType::DATA, 1);
+	IcebergManifest delete_manifest(0, IcebergManifestContentType::DELETE, 2);
+	IcebergManifestEntry data_entry, delete_entry;
+	data_entry.status = delete_entry.status = IcebergManifestEntryStatusType::ADDED;
+	data_entry.data_file.content = IcebergManifestEntryContentType::DATA;
+	delete_entry.data_file.content = IcebergManifestEntryContentType::EQUALITY_DELETES;
+	// No metrics for the first equality key. The second key can still rule out a match.
+	delete_entry.data_file.equality_ids = {schema.columns[0]->id, field_id};
+	delete_entry.data_file.record_count = 2;
+	delete_entry.data_file.null_value_counts[field_id] = 2;
+	delete_entry.data_file.value_counts[field_id] = 2;
+	data_entry.data_file.record_count = 3;
+	data_entry.data_file.value_counts[field_id] = 3;
+	IcebergEqualityDeleteBounds bounds;
+	auto applies = [&] {
+		return pruner.DeleteFileMatchesDataFile(delete_entry.data_file, delete_manifest.partition_spec_id,
+		                                        delete_entry.TryGetSequenceNumber(delete_manifest),
+		                                        data_entry.data_file, data_manifest.partition_spec_id,
+		                                        data_entry.TryGetSequenceNumber(data_manifest), {}, &bounds);
+	};
+	REQUIRE(applies()); // Missing null counts allow a match.
+	data_entry.data_file.null_value_counts[field_id] = 1;
+	REQUIRE(applies());
+	data_entry.data_file.null_value_counts[field_id] = 0;
+	REQUIRE_FALSE(applies());
+}
+
+TEST_CASE("Iceberg deletes distinguish signed zeros in floating-point partitions", "[iceberg_planning]") {
+	PlanningTest test;
+	Query(test.connection, "CREATE TABLE lake.default.t (part DOUBLE)");
+	auto bound = test.Bind();
+	auto &base = bound->Cast<MultiFileBindData>().file_list->Cast<IcebergMultiFileList>().GetScanPlanner();
+	auto metadata = base.GetMetadata().Copy();
+	auto spec = PartitionSpec();
+	metadata.partition_specs.emplace(spec.spec_id, spec);
+	IcebergTableFilters filters;
+	IcebergFilePruner pruner(*test.connection.context, metadata, base.GetSchema(), filters);
+	IcebergManifest delete_manifest(spec.spec_id, IcebergManifestContentType::DELETE, 2);
+	IcebergManifest data_manifest(spec.spec_id, IcebergManifestContentType::DATA, 1);
+
+	auto applies = [&](const Value &delete_value, const Value &data_value) {
+		auto delete_entry = DeleteEntry(0, delete_value);
+		delete_entry.data_file.content = IcebergManifestEntryContentType::EQUALITY_DELETES;
+		auto data_entry = DeleteEntry(0, data_value);
+		data_entry.data_file.content = IcebergManifestEntryContentType::DATA;
+		IcebergEqualityDeleteBounds bounds;
+		return pruner.DeleteFileMatchesDataFile(delete_entry.data_file, delete_manifest.partition_spec_id,
+		                                        delete_entry.TryGetSequenceNumber(delete_manifest),
+		                                        data_entry.data_file, data_manifest.partition_spec_id,
+		                                        data_entry.TryGetSequenceNumber(data_manifest),
+		                                        IcebergFilePruner::PartitionValueMap(data_entry.data_file), &bounds);
+	};
+	for (auto type_id : {LogicalTypeId::FLOAT, LogicalTypeId::DOUBLE}) {
+		const LogicalType type(type_id);
+		INFO(type.ToString());
+		auto positive_zero = Value::DOUBLE(0.0).DefaultCastAs(type);
+		auto negative_zero = Value::DOUBLE(-0.0).DefaultCastAs(type);
+		auto nan = Value::DOUBLE(std::numeric_limits<double>::quiet_NaN()).DefaultCastAs(type);
+		auto negative_nan = Value::DOUBLE(-std::numeric_limits<double>::quiet_NaN()).DefaultCastAs(type);
+		REQUIRE_FALSE(applies(positive_zero, negative_zero));
+		REQUIRE_FALSE(applies(negative_zero, positive_zero));
+		REQUIRE(applies(positive_zero, positive_zero));
+		REQUIRE(applies(negative_zero, negative_zero));
+		REQUIRE(applies(nan, negative_nan));
+	}
+}
+
+TEST_CASE("Iceberg server predicates preserve SQL comparisons with either sign of zero", "[iceberg_planning]") {
+	auto json = [](const rest_api_objects::Predicate &predicate) {
+		JSONWriter writer;
+		writer.SetRoot(predicate.ToJSON(writer));
+		auto text = writer.ToString();
+		return JSONDocument::Parse(text.data(), text.size());
+	};
+	for (auto &type : vector<LogicalType> {LogicalType::FLOAT, LogicalType::DOUBLE}) {
+		for (auto number : {0.0, -0.0}) {
+			auto zero = Value::DOUBLE(number).DefaultCastAs(type);
+			CAPTURE(type.ToString(), zero.ToString());
+			for (auto op : {ExpressionType::COMPARE_EQUAL, ExpressionType::COMPARE_NOTEQUAL,
+			                ExpressionType::COMPARE_LESSTHAN, ExpressionType::COMPARE_LESSTHANOREQUALTO,
+			                ExpressionType::COMPARE_GREATERTHAN, ExpressionType::COMPARE_GREATERTHANOREQUALTO}) {
+				auto filter = ExpressionFilter::CreateComparisonFilter(op, zero);
+				INFO(filter->ToString("p"));
+				auto converted = IcebergExpression::TryConvertFilter(*filter->expr, "p");
+				REQUIRE(converted);
+				auto doc = json(*converted);
+				auto root = doc->GetRoot();
+				if (op == ExpressionType::COMPARE_EQUAL || op == ExpressionType::COMPARE_NOTEQUAL) {
+					REQUIRE(root.GetMember("type").GetString() ==
+					        (op == ExpressionType::COMPARE_EQUAL ? "in" : "not-in"));
+					vector<bool> signs;
+					root.GetMember("values").IterateArray([&](JSONValue value) {
+						REQUIRE(value.GetNumber() == 0);
+						signs.push_back(std::signbit(value.GetNumber()));
+					});
+					std::sort(signs.begin(), signs.end());
+					CHECK(signs == vector<bool> {false, true});
+				} else {
+					auto value = root.GetMember("value").GetNumber();
+					CHECK(value == 0);
+					CHECK(std::signbit(value) == (op == ExpressionType::COMPARE_LESSTHAN ||
+					                              op == ExpressionType::COMPARE_GREATERTHANOREQUALTO));
+				}
+			}
+			auto other = Value::DOUBLE(2.5).DefaultCastAs(type);
+			auto set = IcebergExpression::SetExpression("in", "p", {zero, other, zero});
+			REQUIRE(set);
+			auto doc = json(*set);
+			vector<string> members;
+			doc->GetRoot().GetMember("values").IterateArray(
+			    [&](JSONValue value) { members.push_back(Value::DOUBLE(value.GetNumber()).ToString()); });
+			std::sort(members.begin(), members.end());
+			CHECK(members == vector<string> {"-0.0", "0.0", "2.5"});
+			// Never send a partially converted set if a later literal is unsupported.
+			auto null_value = Value(type);
+			CHECK_FALSE(IcebergExpression::SetExpression("in", "p", {zero, null_value}));
 		}
 	}
 }
@@ -981,8 +1338,7 @@ public:
 	bool CanHandleFile(const string &file) override {
 		return file == path;
 	}
-	unique_ptr<FileHandle> OpenFile(const string &file, FileOpenFlags flags,
-	                                optional_ptr<FileOpener> opener = nullptr) override {
+	unique_ptr<FileHandle> OpenFile(Context &context, const string &file, FileOpenFlags flags) override {
 		unique_lock<mutex> guard(lock);
 		opens++;
 		entered = true;
@@ -996,7 +1352,7 @@ public:
 		if (failure == 2) {
 			throw InterruptException();
 		}
-		return LocalFileSystem::OpenFile(file, flags, opener);
+		return LocalFileSystem::OpenFile(context, file, flags);
 	}
 	bool WaitForReader() {
 		unique_lock<mutex> guard(lock);
@@ -1022,6 +1378,80 @@ private:
 	idx_t opens = 0;
 };
 
+//! Holds every open of one of the given files until a second one overlaps it, and records the overlap.
+//! Once an open has waited in vain the gate stays open, so a serial reader still finishes.
+class OverlappingOpensFileSystem : public LocalFileSystem {
+public:
+	explicit OverlappingOpensFileSystem(unordered_set<string> paths_p) : paths(std::move(paths_p)) {
+	}
+	string GetName() const override {
+		return "OverlappingOpensFileSystem";
+	}
+	bool CanHandleFile(const string &file) override {
+		return paths.count(file) > 0;
+	}
+	unique_ptr<FileHandle> OpenFile(Context &context, const string &file, FileOpenFlags flags) override {
+		{
+			unique_lock<mutex> guard(lock);
+			active++;
+			max_active = MaxValue(max_active, active);
+			cv.notify_all();
+			if (!gave_up && !cv.wait_for(guard, std::chrono::seconds(10), [&] { return max_active > 1 || gave_up; })) {
+				gave_up = true;
+				cv.notify_all();
+			}
+			active--;
+		}
+		return LocalFileSystem::OpenFile(context, file, flags);
+	}
+	idx_t MaxOverlappingOpens() {
+		lock_guard<mutex> guard(lock);
+		return max_active;
+	}
+
+private:
+	unordered_set<string> paths;
+	mutex lock;
+	std::condition_variable cv;
+	idx_t active = 0;
+	idx_t max_active = 0;
+	bool gave_up = false;
+};
+
+//! Fails every open of one file, and lets a test wait until that happened.
+class FailingManifestFileSystem : public LocalFileSystem {
+public:
+	explicit FailingManifestFileSystem(string path_p) : path(std::move(path_p)) {
+	}
+	string GetName() const override {
+		return "FailingManifestFileSystem";
+	}
+	bool CanHandleFile(const string &file) override {
+		return file == path;
+	}
+	unique_ptr<FileHandle> OpenFile(Context &context, const string &file, FileOpenFlags flags) override {
+		{
+			lock_guard<mutex> guard(lock);
+			opened = true;
+		}
+		cv.notify_all();
+		throw IOException("Injected delete manifest read failure");
+	}
+	bool WaitForOpen() {
+		unique_lock<mutex> guard(lock);
+		return cv.wait_for(guard, std::chrono::seconds(10), [&] { return opened; });
+	}
+	bool WasOpened() {
+		lock_guard<mutex> guard(lock);
+		return opened;
+	}
+
+private:
+	string path;
+	mutex lock;
+	std::condition_variable cv;
+	bool opened = false;
+};
 } // namespace
 
 TEST_CASE("Iceberg overlapping lazy delete loads publish atomically and propagate failures", "[iceberg_planning]") {
@@ -1132,8 +1562,8 @@ TEST_CASE("Iceberg overlapping lazy delete loads publish atomically and propagat
 		annotated_lock_guard<annotated_mutex> guard(retry.lock);
 		retry.LoadManifestList();
 		auto descriptors = retry.DeleteManifests();
-		IcebergManifestFileScanInfo info(context.metadata, context.snapshot, descriptors, context.options, fs,
-		                                 context.path, nullptr, {0, 1});
+		IcebergManifestFileScanInfo info(context.context, context.metadata, context.snapshot, descriptors,
+		                                 context.options, fs, context.path, nullptr, {0, 1});
 		auto &cache = ObjectCache::GetObjectCache(context.context);
 		for (idx_t i = 0; i < 2; i++) {
 			auto cached = cache.GetWithTypePrefix<IcebergParsedManifest>(ManifestCacheKey(info, i));
@@ -1148,6 +1578,314 @@ TEST_CASE("Iceberg overlapping lazy delete loads publish atomically and propagat
 		if (retained) {
 			REQUIRE(indexes[0].index.get() == retained.get());
 		}
+	}
+}
+
+TEST_CASE("Iceberg delete manifest read failure on a waiting thread reaches the owner and waiter",
+          "[iceberg_planning]") {
+	bool interrupted = false;
+	SECTION("I/O failure on the waiting thread") {
+	}
+	SECTION("A query interrupt prevents the waiting thread from reading another manifest") {
+		interrupted = true;
+	}
+	PlanningTest test;
+	// Two read tasks, and no thread besides the two callers below that could run them.
+	Query(test.connection, "SET threads=2");
+	Query(test.connection, "SET external_threads=2");
+	Query(test.connection, "SET async_threads=0");
+	Query(test.connection, "SET enable_external_file_cache=false");
+	Query(test.connection, "SET iceberg_enable_manifest_cache=false");
+	Query(test.connection, "CREATE TABLE lake.default.t (id INTEGER) WITH "
+	                       "('format-version'=3, 'commit.manifest-merge.enabled'='false')");
+	Query(test.connection, "INSERT INTO lake.default.t SELECT range FROM range(10)");
+	Query(test.connection, "INSERT INTO lake.default.t SELECT range FROM range(10,20)");
+	Query(test.connection, "DELETE FROM lake.default.t WHERE id=1");
+	Query(test.connection, "DELETE FROM lake.default.t WHERE id=12");
+	auto bound = test.Bind();
+	Query(test.connection, "SET iceberg_enable_manifest_cache=true");
+	auto &base = bound->Cast<MultiFileBindData>().file_list->Cast<IcebergMultiFileList>().GetScanPlanner();
+	auto &fs = FileSystem::GetFileSystem(*test.connection.context);
+	IcebergScanPlanContext context {
+	    *test.connection.context, fs,     base.GetPath(), base.GetOptions(), base.GetSnapshot(), base.GetMetadata(),
+	    base.GetSchema(),         nullptr};
+	annotated_mutex planning_lock;
+	IcebergManifestStore store(planning_lock, context);
+	string held_path;
+	string failing_path;
+	{
+		annotated_lock_guard<annotated_mutex> guard(store.lock);
+		store.LoadManifestList();
+		REQUIRE(store.DeleteManifests().size() == 2);
+		held_path = store.DeleteManifests()[0].GetFile().manifest_path;
+		failing_path = store.DeleteManifests()[1].GetFile().manifest_path;
+	}
+	auto held = make_uniq<GatedManifestFileSystem>(held_path, 0);
+	auto failing = make_uniq<FailingManifestFileSystem>(failing_path);
+	auto &held_gate = *held;
+	auto &failing_gate = *failing;
+	auto &database_fs = FileSystem::GetFileSystem(*test.database.instance);
+	database_fs.RegisterSubSystem(std::move(held));
+	database_fs.RegisterSubSystem(std::move(failing));
+	auto read = [&](vector<idx_t> indexes) {
+		try {
+			store.ReadDeleteManifests(indexes, 0);
+			return string();
+		} catch (std::exception &ex) {
+			return string(ex.what());
+		}
+	};
+	// The owner's read task stays inside the open of the first manifest until the gate is released.
+	auto owner = std::async(std::launch::async, [&] { return read({0, 1}); });
+	auto owner_held = held_gate.WaitForReader();
+	auto owner_count = IcebergManifestStoreTest::LoadOwners(store, 0);
+	if (interrupted) {
+		context.context.Interrupt();
+	}
+	// The waiter can run the second task, which must honor the interrupt before attempting another open.
+	auto waiter = std::async(std::launch::async, [&] { return read({0}); });
+	bool waiter_progress;
+	if (interrupted) {
+		auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+		while (IcebergManifestStoreTest::LoadOwners(store, 0) <= owner_count &&
+		       std::chrono::steady_clock::now() < deadline) {
+			std::this_thread::yield();
+		}
+		waiter_progress = IcebergManifestStoreTest::LoadOwners(store, 0) > owner_count;
+	} else {
+		waiter_progress = failing_gate.WaitForOpen();
+	}
+	// Always unblock before assertions or future destruction, including on failure.
+	held_gate.Release();
+	auto owner_error = owner.get();
+	auto waiter_error = waiter.get();
+	auto second_manifest_opened = failing_gate.WasOpened();
+	context.context.ClearInterrupt();
+	database_fs.UnregisterSubSystem("GatedManifestFileSystem");
+	database_fs.UnregisterSubSystem("FailingManifestFileSystem");
+	INFO(owner_error);
+	REQUIRE(owner_held);
+	REQUIRE(waiter_progress);
+	REQUIRE(StringUtil::Contains(owner_error, interrupted ? "Interrupted" : "Injected delete manifest read failure"));
+	REQUIRE(owner_error == waiter_error);
+	REQUIRE(second_manifest_opened == !interrupted);
+	// Clearing the interrupt does not publish a failed load or cause a retry on this store.
+	REQUIRE(read({0, 1}) == owner_error);
+	// Neither index is published, and the manifest that was read is not cached either.
+	annotated_lock_guard<annotated_mutex> guard(store.lock);
+	REQUIRE_THROWS_AS(store.GetDeleteIndexes({0}), InternalException);
+	REQUIRE_THROWS_AS(store.GetDeleteIndexes({1}), InternalException);
+	auto descriptors = store.DeleteManifests();
+	IcebergManifestFileScanInfo info(context.context, context.metadata, context.snapshot, descriptors, context.options,
+	                                 fs, context.path, nullptr, {0, 1});
+	auto &cache = ObjectCache::GetObjectCache(context.context);
+	for (idx_t i = 0; i < 2; i++) {
+		REQUIRE_FALSE(cache.GetWithTypePrefix<IcebergParsedManifest>(ManifestCacheKey(info, i)));
+	}
+}
+
+TEST_CASE("Iceberg delete manifests are read by waiting threads and by async threads", "[iceberg_planning]") {
+	bool single_data_file = false;
+	SECTION("Threads waiting for the load run its read tasks") {
+	}
+	SECTION("Async threads run the read tasks when no other thread waits") {
+		single_data_file = true;
+	}
+	PlanningTest test;
+	auto &connection = test.connection;
+	// Two threads, so a load of the delete manifests schedules two read tasks.
+	Query(connection, "SET threads=2");
+	if (!single_data_file) {
+		// Without async threads only a thread that waits for the load can run the second task.
+		Query(connection, "SET async_threads=0");
+	}
+	Query(connection, "SET enable_external_file_cache=false");
+	Query(connection, "SET iceberg_enable_manifest_cache=false");
+	Query(connection, "CREATE TABLE lake.default.t (id INTEGER) WITH "
+	                  "('format-version'=2, 'commit.manifest-merge.enabled'='false')");
+	Query(connection, "INSERT INTO lake.default.t SELECT range FROM range(10)");
+	if (!single_data_file) {
+		Query(connection, "INSERT INTO lake.default.t SELECT range FROM range(10,20)");
+	}
+	// Every DELETE adds a delete manifest with deletes for every data file, so the scan of each needs all four.
+	for (idx_t i = 0; i < 4; i++) {
+		Query(connection, StringUtil::Format("DELETE FROM lake.default.t WHERE id %% 10 = %llu", i));
+	}
+	auto manifests = connection.Query("SELECT DISTINCT manifest_path FROM iceberg_metadata(lake.default.t) "
+	                                  "WHERE manifest_content = 'DELETE'");
+	REQUIRE_FALSE(manifests->HasError());
+	unordered_set<string> delete_manifests;
+	for (idx_t i = 0; i < manifests->RowCount(); i++) {
+		delete_manifests.insert(manifests->Collection().GetValue(0, i).ToString());
+	}
+	REQUIRE(delete_manifests.size() == 4);
+
+	auto gated = make_uniq<OverlappingOpensFileSystem>(std::move(delete_manifests));
+	auto &gate = *gated;
+	auto &fs = FileSystem::GetFileSystem(*test.database.instance);
+	fs.RegisterSubSystem(std::move(gated));
+	auto result = connection.Query("SELECT count(*) FROM lake.default.t");
+	auto overlapping_opens = gate.MaxOverlappingOpens();
+	fs.UnregisterSubSystem("OverlappingOpensFileSystem");
+
+	REQUIRE_FALSE(result->HasError());
+	REQUIRE(result->Collection().GetValue(0, 0) == Value::BIGINT(single_data_file ? 6 : 12));
+	// Both read tasks ran at once: the second on the thread that waits for the load, or on an async thread.
+	REQUIRE(overlapping_opens == 2);
+}
+
+TEST_CASE("Parquet leaf reads overlap and publish batches to independent scan views", "[iceberg_planning]") {
+	PlanningTest test;
+	auto &connection = test.connection;
+	Query(connection, "SET threads=3");
+	Query(connection, "SET async_threads=0");
+	Query(connection, "SET enable_external_file_cache=false");
+	const auto manifest_dir =
+	    FileSystem::GetLocal(*test.database.instance)
+	        .JoinPath(FileSystem::GetWorkingDirectory(), "data", "persistent", "leaf_planning_manifests");
+	connection.BeginTransaction();
+	auto schema = make_shared_ptr<IcebergTableSchema>();
+	schema->schema_id = 0;
+	auto id = make_uniq<IcebergColumnDefinition>();
+	id->id = 1;
+	id->name = "id";
+	id->type = LogicalType::INTEGER;
+	id->required = true;
+	schema->columns.push_back(std::move(id));
+	auto metadata = make_shared_ptr<IcebergTableMetadata>(IcebergTableMetadataSchemas {});
+	metadata->iceberg_version = 4;
+	metadata->location = manifest_dir;
+	metadata->GetSchemasMutable().AddSchemaOrGetExisting(schema);
+	IcebergSnapshot snapshot(0, 1);
+	snapshot.root_manifest = IcebergRootManifestRef {"root.parquet"};
+	auto scan_info =
+	    make_shared_ptr<IcebergScanInfo>(manifest_dir, metadata, IcebergSnapshotScanInfo {snapshot, 0}, *schema);
+	IcebergScanPlanner planner(*connection.context, scan_info, manifest_dir, {});
+	auto view = planner.CreateView({});
+	auto &fs = FileSystem::GetFileSystem(*test.database.instance);
+	SECTION("Disjoint filtered views schedule previously skipped leaves and skip each other's batches") {
+		// Give the two references disjoint bounds. The physical leaves have no per-file metrics.
+		auto &context = *connection.context;
+		auto root_path = manifest_dir + "/root.parquet";
+		auto root = make_shared_ptr<IcebergParsedRootManifest>();
+		root->manifest = ParquetManifestReader::ReadRoot(context, OpenFileInfo(root_path));
+		for (auto &entry : root->manifest.entries) {
+			if (auto leaf = std::get_if<IcebergDataManifestRef>(&entry)) {
+				auto &stats = leaf->content_stats.emplace()[1];
+				stats.lower_bound = stats.upper_bound = Value(leaf->location == "a.parquet" ? 1 : 2);
+			}
+		}
+		IcebergScanPlanContext plan_context {
+		    context, fs, manifest_dir, planner.GetOptions(), planner.GetSnapshot(), *metadata, *schema, nullptr, {}};
+		auto key = ParquetManifestCacheKey(plan_context, ParquetManifestBindingKey(plan_context), root_path, nullopt);
+		root->EstimateMemory(key.size(), manifest_dir.size());
+		ObjectCache::GetObjectCache(context).PutWithTypePrefix<IcebergParsedRootManifest>(key, root);
+		auto type = LogicalType::STRUCT({{"id", LogicalType::INTEGER}});
+		auto a = planner.CreateView(Filters(context, type, "id=1"));
+		auto b = planner.CreateView(Filters(context, type, "id=2"));
+		// Both views retain the direct file, whose statistics are unknown.
+		REQUIRE(a->GetTotalFileCount() == 2051);
+		REQUIRE(StringUtil::EndsWith(a->GetDataFileDescriptor(1)->file_path, "/a-0.parquet"));
+		REQUIRE(b->GetTotalFileCount() == 2051);
+		REQUIRE(StringUtil::EndsWith(b->GetDataFileDescriptor(1)->file_path, "/b-0.parquet"));
+		REQUIRE_FALSE(a->GetDataFileDescriptor(2051));
+		REQUIRE(view->GetTotalFileCount() == 4101);
+	}
+	SECTION("A warm scan pins the parsed root and leaves after cache eviction") {
+		{
+			IcebergScanPlanner cold(*connection.context, scan_info, manifest_dir, {});
+			REQUIRE(cold.GetTotalFileCount() == 4101);
+		}
+		IcebergScanPlanContext context {*connection.context,
+		                                fs,
+		                                manifest_dir,
+		                                planner.GetOptions(),
+		                                planner.GetSnapshot(),
+		                                *metadata,
+		                                *schema,
+		                                nullptr,
+		                                {}};
+		auto binding = ParquetManifestBindingKey(context);
+		auto root_key = ParquetManifestCacheKey(context, binding, manifest_dir + "/root.parquet", nullopt);
+		auto &cache = ObjectCache::GetObjectCache(*connection.context);
+		auto root = cache.GetWithTypePrefix<IcebergParsedRootManifest>(root_key);
+		REQUIRE(root);
+		REQUIRE(root->GetEstimatedCacheMemory().GetIndex() > sizeof(IcebergParsedRootManifest));
+		weak_ptr<IcebergParsedRootManifest> root_owner = root;
+		REQUIRE(planner.GetTotalFileCount() == 4101);
+		for (auto &entry : root->manifest.entries) {
+			auto leaf_ref = std::get_if<IcebergDataManifestRef>(&entry);
+			if (!leaf_ref) {
+				continue;
+			}
+			auto leaf_key = ParquetManifestCacheKey(context, binding, manifest_dir + "/" + leaf_ref->location,
+			                                        leaf_ref->file_size_in_bytes);
+			auto leaf = cache.GetWithTypePrefix<IcebergParsedLeafManifest>(leaf_key);
+			REQUIRE(leaf);
+			REQUIRE(leaf->manifest.entries.size() == 2050);
+			weak_ptr<IcebergParsedLeafManifest> owner = leaf;
+			leaf.reset();
+			cache.DeleteWithTypePrefix<IcebergParsedLeafManifest>(leaf_key);
+			REQUIRE(!owner.expired());
+		}
+		root.reset();
+		cache.DeleteWithTypePrefix<IcebergParsedRootManifest>(root_key);
+		REQUIRE(!root_owner.expired());
+		REQUIRE(view->GetTotalFileCount() == 4101);
+		REQUIRE(view->GetDataFileDescriptor(0)->first_row_id == 4100);
+	}
+	SECTION("Two distinct leaf files open concurrently") {
+		auto gate = make_uniq<OverlappingOpensFileSystem>(
+		    unordered_set<string> {manifest_dir + "/a.parquet", manifest_dir + "/b.parquet"});
+		auto &opens = *gate;
+		fs.RegisterSubSystem(std::move(gate));
+		auto replay = std::async(std::launch::async, [&] { return view->GetTotalFileCount(); });
+		REQUIRE(planner.GetTotalFileCount() == 4101);
+		REQUIRE(replay.get() == 4101);
+		REQUIRE(opens.MaxOverlappingOpens() == 2);
+		fs.UnregisterSubSystem("OverlappingOpensFileSystem");
+	}
+	SECTION("A blocked leaf leaves other batches available") {
+		auto gate = make_uniq<GatedManifestFileSystem>(manifest_dir + "/a.parquet", 0);
+		auto &held = *gate;
+		fs.RegisterSubSystem(std::move(gate));
+		// Returning the direct file starts both leaf workers. One stays inside OpenFile until released.
+		REQUIRE(planner.GetDataFileDescriptor(0)->first_row_id == 4100);
+		auto entered = held.WaitForReader();
+		auto other_leaf = std::async(std::launch::async, [&] { return view->GetDataFileDescriptor(2050); });
+		auto streamed = other_leaf.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+		held.Release();
+		auto last = other_leaf.get();
+		fs.UnregisterSubSystem("GatedManifestFileSystem");
+		REQUIRE(entered);
+		REQUIRE(streamed);
+		REQUIRE(last);
+		REQUIRE(last->first_row_id == 4099);
+		REQUIRE(planner.GetTotalFileCount() == 4101);
+	}
+	SECTION("Both views observe an interrupted leaf") {
+		auto gate = make_uniq<GatedManifestFileSystem>(manifest_dir + "/a.parquet", 2);
+		auto &held = *gate;
+		fs.RegisterSubSystem(std::move(gate));
+		REQUIRE(planner.GetDataFileDescriptor(0)->first_row_id == 4100);
+		auto entered = held.WaitForReader();
+		auto consume = [](IcebergScanPlanner &scan) {
+			try {
+				scan.GetTotalFileCount();
+			} catch (const std::exception &ex) {
+				return ErrorData(ex).Type();
+			}
+			return ExceptionType::INVALID;
+		};
+		auto first = std::async(std::launch::async, [&] { return consume(planner); });
+		auto second = std::async(std::launch::async, [&] { return consume(*view); });
+		held.Release();
+		auto first_error = first.get();
+		auto second_error = second.get();
+		fs.UnregisterSubSystem("GatedManifestFileSystem");
+		REQUIRE(entered);
+		REQUIRE(first_error == ExceptionType::INTERRUPT);
+		REQUIRE(second_error == first_error);
 	}
 }
 
@@ -1181,6 +1919,10 @@ TEST_CASE("Iceberg parsed manifest ownership inheritance identity and eviction",
 	REQUIRE(first[0].parsed_manifest);
 	REQUIRE_FALSE(first[1].HasManifestEntries());
 	auto owner = first[0].parsed_manifest;
+	IcebergDataManifestRef carried;
+	carried.target = owner->DataManifest();
+	auto &avro = std::get<shared_ptr<const IcebergAvroDataManifest>>(carried.target);
+	REQUIRE(avro->entries.get() == &first[0].GetManifestEntries());
 	auto entry_address = &owner->Entries()[0];
 	auto file = descriptors[0].GetFile();
 	file.sequence_number = 100;
@@ -1189,6 +1931,7 @@ TEST_CASE("Iceberg parsed manifest ownership inheritance identity and eviction",
 	vector<IcebergManifestListEntry> second {IcebergManifestListEntry(file), descriptors[1]};
 	REQUIRE(read(second, {0, 1}) == 1);
 	REQUIRE(second[0].parsed_manifest.get() == owner.get());
+	REQUIRE(second[0].parsed_manifest->DataManifest().get() == avro.get());
 	REQUIRE(&second[0].GetManifestEntries()[0] == entry_address);
 	REQUIRE(second[1].GetManifestEntries().size() == 1);
 	const auto &entry = second[0].GetManifestEntries()[0];
@@ -1199,10 +1942,12 @@ TEST_CASE("Iceberg parsed manifest ownership inheritance identity and eviction",
 	REQUIRE(entry.GetSequenceNumber(file) == 100);
 	REQUIRE(entry.GetFileSequenceNumber(file) == 100);
 	REQUIRE(entry.GetSnapshotId(file) == 200);
-	BoundIcebergManifestListEntry binding(7, second[0], IcebergRowLineageMode::NONE);
-	auto rebound = binding.BindEntry(entry);
-	REQUIRE(rebound.manifest_file_idx == 7);
-	REQUIRE(rebound.GetFirstRowId() == 300);
+	BoundIcebergManifestListEntry binding(second[0], IcebergRowLineageMode::NONE);
+	auto rebound = binding.BindEntry(0);
+	REQUIRE(rebound.partition_spec_id == file.partition_spec_id);
+	REQUIRE(rebound.sequence_number == 100);
+	REQUIRE(rebound.row_lineage_mode == IcebergRowLineageMode::NONE);
+	REQUIRE(rebound.first_row_id == 300);
 	// Rewriting resolves this descriptor's inheritance in a private copy.
 	auto rewritten = file.PrepareEntriesForRewrite(second[0].TakeManifestEntries());
 	REQUIRE(rewritten[0].GetSnapshotId() == entry.GetSnapshotId(file));
@@ -1210,8 +1955,8 @@ TEST_CASE("Iceberg parsed manifest ownership inheritance identity and eviction",
 	REQUIRE(rewritten[0].status == IcebergManifestEntryStatusType::EXISTING);
 	REQUIRE(&first[0].GetManifestEntries()[0] == entry_address);
 
-	IcebergManifestFileScanInfo info(base.GetMetadata(), base.GetSnapshot(), descriptors, base.GetOptions(), fs,
-	                                 base.GetPath(), nullptr, {0});
+	IcebergManifestFileScanInfo info(context, base.GetMetadata(), base.GetSnapshot(), descriptors, base.GetOptions(),
+	                                 fs, base.GetPath(), nullptr, {0});
 	auto key = ManifestCacheKey(info, 0);
 	auto &cache = ObjectCache::GetObjectCache(context);
 	REQUIRE(cache.GetWithTypePrefix<IcebergParsedManifest>(key).get() == owner.get());
@@ -1233,6 +1978,9 @@ TEST_CASE("Iceberg parsed manifest ownership inheritance identity and eviction",
 	                    Catch::Contains("more entries than its manifest-list counts"));
 	auto invalid_content = descriptors;
 	invalid_content[0].GetManifest().content = IcebergManifestContentType::DELETE;
+	IcebergManifestFileScanInfo delete_info(context, base.GetMetadata(), base.GetSnapshot(), invalid_content,
+	                                        base.GetOptions(), fs, base.GetPath(), nullptr, {0});
+	REQUIRE(ManifestCacheKey(delete_info, 0) != key);
 	REQUIRE_THROWS_WITH(read(invalid_content, {0}), Catch::Contains("header does not match"));
 
 	// Interleave two misses before either one publishes, as in concurrent scans.
@@ -1283,8 +2031,8 @@ TEST_CASE("Iceberg parsed manifest ownership inheritance identity and eviction",
 
 	// Publication-time validation failure cannot destroy entries already exposed
 	// to streaming consumers, nor publish the successful prefix of the load.
-	IcebergManifestFileScanInfo both_info(base.GetMetadata(), base.GetSnapshot(), descriptors, base.GetOptions(), fs,
-	                                      base.GetPath(), nullptr, {0, 1});
+	IcebergManifestFileScanInfo both_info(context, base.GetMetadata(), base.GetSnapshot(), descriptors,
+	                                      base.GetOptions(), fs, base.GetPath(), nullptr, {0, 1});
 	auto second_key = ManifestCacheKey(both_info, 1);
 	cache.DeleteWithTypePrefix<IcebergParsedManifest>(key);
 	cache.DeleteWithTypePrefix<IcebergParsedManifest>(second_key);
@@ -1315,7 +2063,7 @@ TEST_CASE("Iceberg parsed manifest ownership inheritance identity and eviction",
 	info.partition_field_id_to_type[1000] = LogicalType::BIGINT;
 	REQUIRE(ManifestCacheKey(info, 0) != key);
 	auto metadata = base.GetMetadata().Copy();
-	IcebergManifestFileScanInfo changed(metadata, base.GetSnapshot(), descriptors, base.GetOptions(), fs,
+	IcebergManifestFileScanInfo changed(context, metadata, base.GetSnapshot(), descriptors, base.GetOptions(), fs,
 	                                    base.GetPath(), nullptr, {0});
 	REQUIRE(ManifestCacheKey(changed, 0) == key);
 	metadata.table_uuid += "-other";
@@ -1328,9 +2076,9 @@ TEST_CASE("Iceberg parsed manifest ownership inheritance identity and eviction",
 	REQUIRE(ManifestCacheKey(changed, 0) != key);
 	auto moved_options = base.GetOptions();
 	moved_options.allow_moved_paths = true;
-	IcebergManifestFileScanInfo moved_a(base.GetMetadata(), base.GetSnapshot(), descriptors, moved_options, fs,
+	IcebergManifestFileScanInfo moved_a(context, base.GetMetadata(), base.GetSnapshot(), descriptors, moved_options, fs,
 	                                    "/moved-a", nullptr, {0});
-	IcebergManifestFileScanInfo moved_b(base.GetMetadata(), base.GetSnapshot(), descriptors, moved_options, fs,
+	IcebergManifestFileScanInfo moved_b(context, base.GetMetadata(), base.GetSnapshot(), descriptors, moved_options, fs,
 	                                    "/moved-b", nullptr, {0});
 	REQUIRE(ManifestCacheKey(moved_a, 0) != ManifestCacheKey(moved_b, 0));
 	REQUIRE(ManifestCacheKey(moved_a, 0) != key);
@@ -1339,6 +2087,7 @@ TEST_CASE("Iceberg parsed manifest ownership inheritance identity and eviction",
 TEST_CASE("Iceberg frozen partition index survives its creating connection and cache eviction", "[iceberg_planning]") {
 	DuckDB database(nullptr);
 	shared_ptr<IcebergParsedManifest> payload;
+	IcebergDeleteManifestRef carried;
 	auto spec = PartitionSpec();
 	auto data = DeleteEntry(0, Value(string(100, 'x'))).data_file;
 	{
@@ -1351,6 +2100,9 @@ TEST_CASE("Iceberg frozen partition index survives its creating connection and c
 		    {DeleteEntry(0, Value(string(100, 'x'))), DeleteEntry(1, Value()),
 		     DeleteEntry(2, Value(string(100, 'x')))});
 		payload = make_shared_ptr<IcebergParsedManifest>(*creator.context, manifest, metadata, 32);
+		carried.target = payload->DeleteManifest();
+		REQUIRE(carried.target->delete_index.get() == payload->DeleteIndex().get());
+		REQUIRE(carried.target->entries.get() == &manifest.GetManifestEntries());
 		auto &cache = ObjectCache::GetObjectCache(*creator.context);
 		cache.PutWithTypePrefix<IcebergParsedManifest>("lifetime", payload);
 	}
@@ -1359,8 +2111,10 @@ TEST_CASE("Iceberg frozen partition index survives its creating connection and c
 	REQUIRE(cache.GetWithTypePrefix<IcebergParsedManifest>("lifetime").get() == payload.get());
 	REQUIRE(Candidates(*payload->DeleteIndex(), data, 17) == vector<idx_t> {0, 2});
 	cache.DeleteWithTypePrefix<IcebergParsedManifest>("lifetime");
-	REQUIRE(Candidates(*payload->DeleteIndex(), data, 17) == vector<idx_t> {0, 2});
-	REQUIRE(&payload->Entries()[0] == &payload->DeleteIndex()->Entries()[0]);
+	payload.reset();
+	const auto &index = *carried.target->delete_index;
+	REQUIRE(Candidates(index, data, 17) == vector<idx_t> {0, 2});
+	REQUIRE(&index.Entries() == carried.target->entries.get());
 }
 
 namespace {
@@ -1376,8 +2130,7 @@ public:
 	bool CanHandleFile(const string &file) override {
 		return file == path;
 	}
-	unique_ptr<FileHandle> OpenFile(const string &file, FileOpenFlags flags,
-	                                optional_ptr<FileOpener> opener = nullptr) override {
+	unique_ptr<FileHandle> OpenFile(Context &context, const string &file, FileOpenFlags flags) override {
 		{
 			lock_guard<mutex> guard(lock);
 			opened = true;
@@ -1400,7 +2153,7 @@ private:
 //! Throws from the next task start hook once armed, and lets a test wait until that happened.
 class ThrowingTaskStartState : public ClientContextState {
 public:
-	void OnTaskStart(ClientContext &context) override {
+	void OnTaskStart(Context &context) override {
 		{
 			lock_guard<mutex> guard(lock);
 			if (!armed) {
@@ -1472,7 +2225,7 @@ struct DeleteFileLoadTest {
 		IcebergDeleteExecutionContext execution {context,
 		                                         FileSystem::GetFileSystem(context),
 		                                         planner.GetPath(),
-		                                         planner.GetOptions(),
+		                                         planner.ShouldRelocateFiles(),
 		                                         planner.GetMetadata(),
 		                                         planner.GetFileSecret()};
 		try {
@@ -1678,8 +2431,8 @@ TEST_CASE("Iceberg delete file read task that fails before it runs reaches the o
 	// Two read tasks, and no thread besides the two callers below that could run them.
 	DeleteFileLoadTest test(IcebergDeleteExecutionState::DELETE_FILES_PER_READ_TASK + 1,
 	                        {"SET threads=2", "SET external_threads=2", "SET async_threads=0"});
-	auto hook =
-	    test.test.connection.context->registered_state->GetOrCreate<ThrowingTaskStartState>("throwing_task_start");
+	auto hook = test.test.connection.context->GetContext().GetRegisteredState().GetOrCreate<ThrowingTaskStartState>(
+	    "throwing_task_start");
 	auto &last = test.descriptors.back();
 	auto gated = make_uniq<GatedManifestFileSystem>(test.descriptors.front().file_path, 0);
 	auto &gate = *gated;
@@ -2048,6 +2801,17 @@ TEST_CASE("Iceberg strict floating file bounds account for NaNs and missing metr
 		file.record_count = 2;
 		file.value_counts[field_id] = 2;
 		file.null_value_counts[field_id] = 0;
+		IcebergTableFilters not_null_filters;
+		not_null_filters.PushFilter(
+		    ColumnIndex(0),
+		    make_uniq<ExpressionFilter>(ExpressionFilter::CreateNullCheckExpression(
+		        make_uniq<BoundReferenceExpression>(type, 0ULL), ExpressionType::OPERATOR_IS_NOT_NULL)));
+		IcebergFilePruner not_null_pruner(*test.connection.context, metadata, schema, not_null_filters);
+		CHECK(not_null_pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file) ==
+		      Match::ROWS_MIGHT_MATCH);
+		CHECK(not_null_pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file, true) ==
+		      Match::ROWS_MUST_MATCH);
+
 		auto zero = Value(0).DefaultCastAs(type);
 		auto one = Value(1).DefaultCastAs(type);
 		auto two = Value(2).DefaultCastAs(type);
@@ -2060,8 +2824,8 @@ TEST_CASE("Iceberg strict floating file bounds account for NaNs and missing metr
 			IcebergTableFilters filters;
 			filters.PushFilter(ColumnIndex(0), std::move(filter));
 			IcebergFilePruner pruner(*test.connection.context, metadata, schema, filters);
-			CHECK(pruner.FileMatchesFilter(manifest, entry, true) == expected);
-			CHECK(pruner.FileMatchesFilter(manifest, entry) ==
+			CHECK(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file, true) == expected);
+			CHECK(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file) ==
 			      (expected == Match::ROWS_MUST_MATCH ? Match::ROWS_MIGHT_MATCH : expected));
 		};
 		for (auto nan_count : {-1, 0, 1}) {
@@ -2070,6 +2834,9 @@ TEST_CASE("Iceberg strict floating file bounds account for NaNs and missing metr
 				file.nan_value_counts[field_id] = nan_count;
 			}
 			auto finite_only = nan_count == 0 ? Match::ROWS_MUST_MATCH : Match::ROWS_MIGHT_MATCH;
+			// Equal finite bounds cannot rule out a matching NaN unless the count is known to be zero.
+			check(ExpressionType::COMPARE_NOTEQUAL, one,
+			      nan_count == 0 ? Match::ROWS_CANNOT_MATCH : Match::ROWS_MIGHT_MATCH);
 			check(ExpressionType::COMPARE_LESSTHAN, two, finite_only);
 			check(ExpressionType::COMPARE_LESSTHANOREQUALTO, one, finite_only);
 			check(ExpressionType::COMPARE_EQUAL, one, finite_only);
@@ -2088,6 +2855,146 @@ TEST_CASE("Iceberg strict floating file bounds account for NaNs and missing metr
 		file.lower_bounds.clear();
 		check(ExpressionType::COMPARE_GREATERTHAN, zero, Match::ROWS_MIGHT_MATCH);
 	}
+}
+
+TEST_CASE("Iceberg OR combines strict and inclusive matches in either child order", "[iceberg_metrics]") {
+	DuckDB database(nullptr);
+	Connection connection(database);
+	auto &context = *connection.context;
+	using Match = IcebergMetricsMatch;
+	const auto any = ExpressionType::CONJUNCTION_OR;
+	const auto all = ExpressionType::CONJUNCTION_AND;
+	auto compare = [](ExpressionType op, int value) {
+		return ExpressionFilter::CreateComparisonFilter(op, Value(value));
+	};
+	auto none = compare(ExpressionType::COMPARE_LESSTHAN, 10);
+	auto some = compare(ExpressionType::COMPARE_EQUAL, 15);
+	auto every = compare(ExpressionType::COMPARE_GREATERTHANOREQUALTO, 10);
+	auto stats = MetricsBounds(Value(10), Value(20));
+
+	auto check_pair = [&](const ExpressionFilter &a, const ExpressionFilter &b, Match expected) {
+		CheckMetrics(context,
+		             ExpressionFilter(make_uniq<BoundConjunctionExpression>(any, a.expr->Copy(), b.expr->Copy())),
+		             stats, expected);
+		CheckMetrics(context,
+		             ExpressionFilter(make_uniq<BoundConjunctionExpression>(any, b.expr->Copy(), a.expr->Copy())),
+		             stats, expected);
+	};
+	check_pair(*none, *none, Match::ROWS_CANNOT_MATCH);
+	check_pair(*none, *some, Match::ROWS_MIGHT_MATCH);
+	check_pair(*some, *some, Match::ROWS_MIGHT_MATCH);
+	check_pair(*none, *every, Match::ROWS_MUST_MATCH);
+	check_pair(*some, *every, Match::ROWS_MUST_MATCH);
+	check_pair(*every, *every, Match::ROWS_MUST_MATCH);
+
+	// An optional comparison cannot prove that every row matches. A required sibling still can.
+	ExpressionFilter optional(CreateOptionalFilterExpression(every->expr->Copy(), LogicalType::INTEGER));
+	check_pair(optional, *none, Match::ROWS_MIGHT_MATCH);
+	check_pair(optional, *every, Match::ROWS_MUST_MATCH);
+	ExpressionFilter nested(make_uniq<BoundConjunctionExpression>(all, some->expr->Copy(), none->expr->Copy()));
+	check_pair(nested, *none, Match::ROWS_CANNOT_MATCH);
+	check_pair(nested, *some, Match::ROWS_MIGHT_MATCH);
+
+	// The >= arm no longer covers rows with NULL. Adding an IS NULL arm must keep the file.
+	stats.has_null = true;
+	check_pair(*none, *every, Match::ROWS_MIGHT_MATCH);
+	ExpressionFilter is_null(ExpressionFilter::CreateNullCheckExpression(
+	    make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0ULL), ExpressionType::OPERATOR_IS_NULL));
+	check_pair(*none, is_null, Match::ROWS_MIGHT_MATCH);
+	stats.has_not_null = false;
+	stats.lower_bound.reset();
+	stats.upper_bound.reset();
+	check_pair(*some, *every, Match::ROWS_CANNOT_MATCH);
+	check_pair(*some, is_null, Match::ROWS_MUST_MATCH);
+}
+
+TEST_CASE("Iceberg NOT IN uses only provable exclusions", "[iceberg_metrics]") {
+	DuckDB database(nullptr);
+	Connection connection(database);
+	auto &context = *connection.context;
+	using Match = IcebergMetricsMatch;
+	auto ref = [] {
+		return make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0ULL);
+	};
+	auto negate = [](unique_ptr<Expression> child) {
+		auto op = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_NOT, LogicalType::BOOLEAN);
+		op->GetChildrenMutable().push_back(std::move(child));
+		return ExpressionFilter(std::move(op));
+	};
+	auto excluded = [&](vector<Value> values) {
+		return negate(ExpressionFilter::CreateInExpression(ref(), std::move(values)));
+	};
+	auto singleton = MetricsBounds(Value(10), Value(10));
+	auto mixed = MetricsBounds(Value(10), Value(20));
+	auto list = excluded({Value(5), Value(10), Value(10)});
+	CheckMetrics(context, list, singleton, Match::ROWS_CANNOT_MATCH);
+	CheckMetrics(context, list, mixed, Match::ROWS_MIGHT_MATCH);
+	CheckMetrics(context, excluded({Value(5), Value(20)}), mixed, Match::ROWS_MIGHT_MATCH);
+	// truncate[1] identifies the source integer. truncate[10] can represent 10 through 19.
+	CheckMetrics(context, list, singleton, Match::ROWS_CANNOT_MATCH, IcebergTransform("truncate[1]"));
+	CheckMetrics(context, list, singleton, Match::ROWS_MIGHT_MATCH, IcebergTransform("truncate[10]"));
+	for (bool missing_upper : {false, true}) {
+		auto partial = singleton;
+		(missing_upper ? partial.upper_bound : partial.lower_bound).reset();
+		CheckMetrics(context, list, partial, Match::ROWS_MIGHT_MATCH);
+		CheckComparison(context, ExpressionType::COMPARE_NOTEQUAL, Value(10), partial, Match::ROWS_MIGHT_MATCH);
+	}
+	IcebergPredicateStats missing;
+	CheckMetrics(context, list, missing, Match::ROWS_MIGHT_MATCH);
+	missing.has_not_null = false;
+	CheckMetrics(context, list, missing, Match::ROWS_CANNOT_MATCH);
+
+	// No non-NULL probe can make NOT IN true when any list member is NULL.
+	auto null = Value(LogicalType::INTEGER);
+	CheckMetrics(context, excluded({null, Value(5)}), mixed, Match::ROWS_CANNOT_MATCH);
+	CheckMetrics(context, excluded({Value(5), null}), mixed, Match::ROWS_CANNOT_MATCH);
+
+	// CAST(x AS BOOLEAN) changes which values are equal. The bounds still describe integer x.
+	auto cast = BoundCastExpression::AddCastToType(context, ref(), LogicalType::BOOLEAN);
+	CheckMetrics(context, negate(ExpressionFilter::CreateInExpression(std::move(cast), {Value::BOOLEAN(false)})),
+	             MetricsBounds(Value(0), Value(10)), Match::ROWS_MIGHT_MATCH);
+	// b NOT IN (false, b IS NULL) is true for true rows and false for false rows.
+	auto bool_ref = [] {
+		return make_uniq<BoundReferenceExpression>(LogicalType::BOOLEAN, 0ULL);
+	};
+	auto in = ExpressionFilter::CreateInExpression(bool_ref(), {Value::BOOLEAN(false)});
+	in->Cast<BoundOperatorExpression>().GetChildrenMutable().push_back(
+	    ExpressionFilter::CreateNullCheckExpression(bool_ref(), ExpressionType::OPERATOR_IS_NULL));
+	CheckMetrics(context, negate(std::move(in)), MetricsBounds(Value::BOOLEAN(false), Value::BOOLEAN(true)),
+	             Match::ROWS_MIGHT_MATCH);
+	mixed.has_null = true;
+	CheckMetrics(context, negate(ExpressionFilter::CreateNullCheckExpression(ref(), ExpressionType::OPERATOR_IS_NULL)),
+	             mixed, Match::ROWS_MIGHT_MATCH);
+}
+
+TEST_CASE("Iceberg ignores an unreadable partition bound and still uses other pruning evidence", "[iceberg_metrics]") {
+	using Match = IcebergMetricsMatch;
+	PlanningTest test;
+	Query(test.connection, "CREATE TABLE lake.default.t (x INTEGER, y INTEGER) PARTITIONED BY (x, y)");
+	auto bound = test.Bind();
+	auto &base = bound->Cast<MultiFileBindData>().file_list->Cast<IcebergMultiFileList>().GetScanPlanner();
+	auto &metadata = base.GetMetadata();
+	auto &spec = metadata.GetLatestPartitionSpec();
+	auto schema = LogicalType::STRUCT({{"x", LogicalType::INTEGER}, {"y", LogicalType::INTEGER}});
+	auto filters = Filters(*test.connection.context, schema, "x = 42 AND y = 7");
+	IcebergFilePruner pruner(*test.connection.context, metadata, base.GetSchema(), filters);
+	IcebergManifest manifest(spec.spec_id, IcebergManifestContentType::DATA, 1);
+	auto entry = MetricsEntry();
+	auto &file = entry.data_file;
+	file.partition_info = {{spec.fields[0].partition_field_id, Value("not an integer")},
+	                       {spec.fields[1].partition_field_id, Value(7)}};
+
+	// With no usable evidence for x, the file can neither be skipped nor guaranteed to match.
+	CHECK(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file) == Match::ROWS_MIGHT_MATCH);
+	CHECK(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file, true) == Match::ROWS_MIGHT_MATCH);
+
+	file.partition_info[1].value = Value(8);
+	CHECK(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file) == Match::ROWS_CANNOT_MATCH);
+	file.partition_info[1].value = Value(7);
+	SetIntegerMetrics(file, spec.fields[0].source_id, 43, 43);
+	CHECK(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file) == Match::ROWS_CANNOT_MATCH);
+	SetIntegerMetrics(file, spec.fields[0].source_id, 42, 42);
+	CHECK(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file, true) == Match::ROWS_MUST_MATCH);
 }
 
 TEST_CASE("Iceberg strict floating identity partitions need no file metrics", "[iceberg_metrics]") {
@@ -2110,8 +3017,8 @@ TEST_CASE("Iceberg strict floating identity partitions need no file metrics", "[
 			IcebergTableFilters filters;
 			filters.PushFilter(ColumnIndex(0), std::move(filter));
 			IcebergFilePruner pruner(*test.connection.context, metadata, base.GetSchema(), filters);
-			CHECK(pruner.FileMatchesFilter(manifest, entry, true) == expected);
-			CHECK(pruner.FileMatchesFilter(manifest, entry) ==
+			CHECK(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file, true) == expected);
+			CHECK(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file) ==
 			      (expected == Match::ROWS_MUST_MATCH ? Match::ROWS_MIGHT_MATCH : expected));
 		};
 		auto nan = Value("NaN").DefaultCastAs(type);
@@ -2163,6 +3070,38 @@ TEST_CASE("Iceberg strict equality recognizes single-value truncated partitions"
 		CheckComparison(context, ExpressionType::COMPARE_EQUAL, boundary, MetricsBounds(boundary, boundary),
 		                Match::ROWS_MIGHT_MATCH, transform);
 	}
+}
+
+TEST_CASE("Iceberg truncate projections respect wrapped integer partitions", "[iceberg_metrics]") {
+	DuckDB database(nullptr);
+	Connection connection(database);
+	auto &context = *connection.context;
+	using Match = IcebergMetricsMatch;
+	IcebergTransform transform("truncate[7]");
+	for (auto type : {LogicalType::INTEGER, LogicalType::BIGINT}) {
+		auto minimum = Value::MinimumValue(type);
+		auto wrapped = transform.ApplyTransform(minimum);
+		auto stats = MetricsBounds(wrapped, wrapped);
+		auto zero = Value::Numeric(type, 0);
+		CheckComparison(context, ExpressionType::COMPARE_GREATERTHAN, zero, stats, Match::ROWS_CANNOT_MATCH, transform);
+		CheckComparison(context, ExpressionType::COMPARE_LESSTHAN, zero, stats, Match::ROWS_MUST_MATCH, transform);
+		CheckComparison(context, ExpressionType::COMPARE_LESSTHAN, minimum, stats, Match::ROWS_CANNOT_MATCH, transform);
+
+		// At width 7 an ordinary key can sort above the wrapped INTEGER key. A mixed summary can match either side.
+		auto mixed = MetricsBounds(zero, MaxValue(wrapped, transform.ApplyTransform(Value::MaximumValue(type))));
+		CheckComparison(context, ExpressionType::COMPARE_GREATERTHAN, zero, mixed, Match::ROWS_MIGHT_MATCH, transform);
+		CheckComparison(context, ExpressionType::COMPARE_LESSTHAN, zero, mixed, Match::ROWS_MIGHT_MATCH, transform);
+	}
+	// A manifest rewritten after int -> long promotion can store the old wrapped int key in a long.
+	auto old_min = Value::BIGINT(NumericLimits<int32_t>::Minimum());
+	auto old_key = Value::BIGINT(2147483646);
+	CheckComparison(context, ExpressionType::COMPARE_EQUAL, old_min, MetricsBounds(old_key, old_key),
+	                Match::ROWS_MIGHT_MATCH, IcebergTransform("truncate[10]"));
+
+	// Older int writers could even put 2147483646 in partition -2147483647 through intermediate overflow.
+	auto legacy_key = Value::INTEGER(-2147483647);
+	CheckComparison(context, ExpressionType::COMPARE_GREATERTHAN, Value(0), MetricsBounds(legacy_key, legacy_key),
+	                Match::ROWS_MIGHT_MATCH, IcebergTransform("truncate[2147483647]"));
 }
 
 TEST_CASE("Iceberg strict partition projections respect discrete boundaries", "[iceberg_metrics]") {
@@ -2240,6 +3179,19 @@ TEST_CASE("Iceberg strict partition projections respect discrete boundaries", "[
 	stats.has_null = true;
 	CheckComparison(context, ExpressionType::COMPARE_EQUAL, Value(10), stats, Match::ROWS_MIGHT_MATCH,
 	                IcebergTransform("void"));
+
+	// 22:30 belongs to hour -2, or -1 with the old rounding. Hour 0 is still out of range.
+	auto before_epoch = Value("1969-12-31 22:30:00").DefaultCastAs(LogicalType::TIMESTAMP);
+	IcebergTransform hour("hour");
+	for (int period : {-2, -1, 0}) {
+		auto bounds = MetricsBounds(Value(period), Value(period));
+		auto expected = period == 0 ? Match::ROWS_CANNOT_MATCH : Match::ROWS_MIGHT_MATCH;
+		CheckComparison(context, ExpressionType::COMPARE_EQUAL, before_epoch, bounds, expected, hour);
+		CheckComparison(context, ExpressionType::COMPARE_LESSTHANOREQUALTO, before_epoch, bounds, expected, hour);
+	}
+	// day(DATE) never rounded: 1969-12-31 cannot occur in epoch day 0.
+	CheckComparison(context, ExpressionType::COMPARE_EQUAL, Value::DATE(1969, 12, 31),
+	                MetricsBounds(Value(0), Value(0)), Match::ROWS_CANNOT_MATCH, IcebergTransform("day"));
 }
 
 TEST_CASE("Iceberg strict file metrics require proof for every filter and only cover data files", "[iceberg_metrics]") {
@@ -2258,19 +3210,19 @@ TEST_CASE("Iceberg strict file metrics require proof for every filter and only c
 	auto other = base.GetSchema().columns[1]->id;
 	SetIntegerMetrics(entry.data_file, id, 10, 30);
 	using Match = IcebergMetricsMatch;
-	REQUIRE(pruner.FileMatchesFilter(manifest, entry, true) == Match::ROWS_MIGHT_MATCH);
+	REQUIRE(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file, true) == Match::ROWS_MIGHT_MATCH);
 	SetIntegerMetrics(entry.data_file, other, 20, 20);
-	REQUIRE(pruner.FileMatchesFilter(manifest, entry, true) == Match::ROWS_MUST_MATCH);
-	REQUIRE(pruner.FileMatchesFilter(manifest, entry) == Match::ROWS_MIGHT_MATCH);
+	REQUIRE(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file, true) == Match::ROWS_MUST_MATCH);
+	REQUIRE(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file) == Match::ROWS_MIGHT_MATCH);
 	entry.data_file.null_value_counts.erase(other);
-	REQUIRE(pruner.FileMatchesFilter(manifest, entry, true) == Match::ROWS_MIGHT_MATCH);
+	REQUIRE(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file, true) == Match::ROWS_MIGHT_MATCH);
 	SetIntegerMetrics(entry.data_file, other, 21, 21);
-	REQUIRE(pruner.FileMatchesFilter(manifest, entry, true) == Match::ROWS_CANNOT_MATCH);
+	REQUIRE(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file, true) == Match::ROWS_CANNOT_MATCH);
 	SetIntegerMetrics(entry.data_file, other, 20, 20);
 	for (auto content :
 	     {IcebergManifestEntryContentType::POSITION_DELETES, IcebergManifestEntryContentType::EQUALITY_DELETES}) {
 		entry.data_file.content = content;
-		REQUIRE(pruner.FileMatchesFilter(manifest, entry, true) == Match::ROWS_MIGHT_MATCH);
+		REQUIRE(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file, true) == Match::ROWS_MIGHT_MATCH);
 	}
 	entry.data_file.content = IcebergManifestEntryContentType::DATA;
 	// Both partition fields prove the same filter; neither proves "other = 20".
@@ -2286,9 +3238,43 @@ TEST_CASE("Iceberg strict file metrics require proof for every filter and only c
 	entry.data_file.lower_bounds.clear();
 	entry.data_file.upper_bounds.clear();
 	entry.data_file.null_value_counts.clear();
-	REQUIRE(pruner.FileMatchesFilter(manifest, entry, true) == Match::ROWS_MIGHT_MATCH);
+	REQUIRE(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file, true) == Match::ROWS_MIGHT_MATCH);
 	SetIntegerMetrics(entry.data_file, other, 20, 20);
-	REQUIRE(pruner.FileMatchesFilter(manifest, entry, true) == Match::ROWS_MUST_MATCH);
+	REQUIRE(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file, true) == Match::ROWS_MUST_MATCH);
+}
+
+TEST_CASE("Iceberg exclusion filters distinguish equality and position delete metrics", "[iceberg_metrics]") {
+	PlanningTest test;
+	Query(test.connection, "CREATE TABLE lake.default.t (k INTEGER)");
+	auto bound = test.Bind();
+	auto &base = bound->Cast<MultiFileBindData>().file_list->Cast<IcebergMultiFileList>().GetScanPlanner();
+	auto field_id = base.GetSchema().columns[0]->id;
+	IcebergManifest manifest(0, IcebergManifestContentType::DELETE, 1);
+	auto entry = MetricsEntry();
+	entry.data_file.equality_ids = {field_id};
+
+	// (k != 10 OR k < 5) cannot match a delete key of 10, but can match a key of 11.
+	IcebergTableFilters filters;
+	auto different = ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_NOTEQUAL, Value(10));
+	auto less = ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_LESSTHAN, Value(5));
+	auto either = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(different->expr),
+	                                                    std::move(less->expr));
+	filters.PushFilter(ColumnIndex(0), make_uniq<ExpressionFilter>(std::move(either)));
+	IcebergFilePruner pruner(*test.connection.context, base.GetMetadata(), base.GetSchema(), filters);
+	using Match = IcebergMetricsMatch;
+	entry.data_file.content = IcebergManifestEntryContentType::EQUALITY_DELETES;
+	SetIntegerMetrics(entry.data_file, field_id, 10, 11);
+	REQUIRE(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file) == Match::ROWS_MIGHT_MATCH);
+	SetIntegerMetrics(entry.data_file, field_id, 10, 10);
+	REQUIRE(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file) == Match::ROWS_CANNOT_MATCH);
+	entry.data_file.upper_bounds.clear();
+	REQUIRE(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file) == Match::ROWS_MIGHT_MATCH);
+
+	// Position deletes apply by path and row position, even when they carry extra row columns.
+	entry.data_file.content = IcebergManifestEntryContentType::POSITION_DELETES;
+	entry.data_file.equality_ids.clear();
+	SetIntegerMetrics(entry.data_file, field_id, 10, 10);
+	REQUIRE(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file) == Match::ROWS_MIGHT_MATCH);
 }
 
 TEST_CASE("Iceberg strict partition metrics cannot cover a sibling struct predicate", "[iceberg_metrics]") {
@@ -2321,9 +3307,11 @@ TEST_CASE("Iceberg strict partition metrics cannot cover a sibling struct predic
 	IcebergManifest manifest(spec.spec_id, IcebergManifestContentType::DATA, 1);
 	auto entry = MetricsEntry();
 	entry.data_file.partition_info = {{1000, Value(10)}};
-	REQUIRE(pruner.FileMatchesFilter(manifest, entry, true) == IcebergMetricsMatch::ROWS_MIGHT_MATCH);
+	REQUIRE(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file, true) ==
+	        IcebergMetricsMatch::ROWS_MIGHT_MATCH);
 	entry.data_file.partition_info[0].value = Value(11);
-	REQUIRE(pruner.FileMatchesFilter(manifest, entry, true) == IcebergMetricsMatch::ROWS_CANNOT_MATCH);
+	REQUIRE(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file, true) ==
+	        IcebergMetricsMatch::ROWS_CANNOT_MATCH);
 }
 
 TEST_CASE("Iceberg missing variant metrics do not hide another column's non-match", "[iceberg_metrics]") {
@@ -2351,10 +3339,13 @@ TEST_CASE("Iceberg missing variant metrics do not hide another column's non-matc
 		auto entry = MetricsEntry();
 		auto integer_id = base.GetSchema().columns[variant_first ? 1 : 0]->id;
 		SetIntegerMetrics(entry.data_file, integer_id, 21, 21);
-		REQUIRE(pruner.FileMatchesFilter(manifest, entry) == IcebergMetricsMatch::ROWS_CANNOT_MATCH);
-		REQUIRE(pruner.FileMatchesFilter(manifest, entry, true) == IcebergMetricsMatch::ROWS_CANNOT_MATCH);
+		REQUIRE(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file) ==
+		        IcebergMetricsMatch::ROWS_CANNOT_MATCH);
+		REQUIRE(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file, true) ==
+		        IcebergMetricsMatch::ROWS_CANNOT_MATCH);
 		SetIntegerMetrics(entry.data_file, integer_id, 20, 20);
-		REQUIRE(pruner.FileMatchesFilter(manifest, entry, true) == IcebergMetricsMatch::ROWS_MIGHT_MATCH);
+		REQUIRE(pruner.FileMatchesFilter(manifest.partition_spec_id, entry.data_file, true) ==
+		        IcebergMetricsMatch::ROWS_MIGHT_MATCH);
 	}
 }
 

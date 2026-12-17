@@ -1,7 +1,7 @@
 {
-  "description": "Use apache/iceberg-rest-fixture as Iceberg Rest Catalog",
-  "on_init": "CREATE SECRET (TYPE S3,KEY_ID 'admin',SECRET 'password',ENDPOINT '127.0.0.1:9000',URL_STYLE 'path',USE_SSL 0); ATTACH '' AS my_datalake (TYPE ICEBERG,CLIENT_ID 'admin',CLIENT_SECRET 'password',URI 'http://127.0.0.1:8181'); Create schema if not exists my_datalake.\"{BASE_TEST_NAME}\"; Set timezone = 'UTC'; set iceberg_default_format_version=3;",
-  "on_new_connection": "use my_datalake.\"{BASE_TEST_NAME}\";",
+  "description": "Run DuckDB tests against the REST fixture. Each test uses a schema scoped to its runner process so retried batches start with fresh catalog state.",
+  "on_init": "CREATE SECRET (TYPE S3,KEY_ID 'admin',SECRET 'password',ENDPOINT '127.0.0.1:9000',URL_STYLE 'path',USE_SSL 0); ATTACH '' AS my_datalake (TYPE ICEBERG,CLIENT_ID 'admin',CLIENT_SECRET 'password',URI 'http://127.0.0.1:8181'); Create schema if not exists my_datalake.\"{BASE_TEST_NAME}_{TEST_UUID}\"; Set timezone = 'UTC'; set iceberg_default_format_version=3;",
+  "on_new_connection": "use my_datalake.\"{BASE_TEST_NAME}_{TEST_UUID}\";",
   "statically_loaded_extensions": [
     "core_functions",
     "parquet",
@@ -114,6 +114,44 @@
   ],
   "skip_tests": [
     {
+      "reason": "DuckDB core issue: list math validates the entire Parquet child vector before excluding NULL parent lists, so a NULL list raises an element-NULL error. Reproduces with ordinary CREATE TABLE and plain read_parquet, without replacement or Iceberg.",
+      "paths": [
+        "test/sql/function/list/list_cosine_similarity.test",
+        "test/sql/function/list/list_distance.test",
+        "test/sql/function/list/list_inner_product.test"
+      ]
+    },
+    {
+      "reason": "Iceberg widens UINTEGER to BIGINT, so DOUBLE comparisons cannot use the lossless native UINTEGER cast-elimination rule asserted by this EXPLAIN test",
+      "paths": [
+        "test/sql/optimizer/expression/test_float_identity.test"
+      ]
+    },
+    {
+      "reason": "Asserts exactly eight scanned rows for a native self-join, Iceberg/Parquet filter pushdown scans seven rows while returning the same join result",
+      "paths": [
+        "test/sql/pragma/profiling/test_custom_profiling_rows_scanned.test"
+      ]
+    },
+    {
+      "reason": "Expects native stats(x) min/max to include NaN, Iceberg bounds exclude NaN and these scans expose unknown min/max statistics",
+      "paths": [
+        "test/sql/storage/nan_min_statistics.test"
+      ]
+    },
+    {
+      "reason": "Expects an unaccessed table dropped by another connection to remain discoverable until a commit-time conflict, the REST catalog reports the table missing at lookup and the test also requires native rowid",
+      "paths": [
+        "test/sql/transactions/conflict_drop_then_delete.test"
+      ]
+    },
+    {
+      "reason": "Creates a new table and appends to another in the same transaction, the extension currently excludes staged table creates from atomic multi-table commits",
+      "paths": [
+        "test/sql/transactions/conflict_rename_append.test"
+      ]
+    },
+    {
       "reason": "Iceberg views do not enforce DuckDB table/view dependency tracking",
       "paths": [
         "test/sql/catalog/view/test_view_schema_change_with_dependencies.test",
@@ -186,7 +224,6 @@
       "paths": [
         "test/sql/catalog/test_create_from_select.test",
         "test/sql/alter/drop_col/test_drop_col_not_null_next.test",
-        "test/sql/join/inner/test_range_join.test",
         "test/sql/types/blob/test_blob_function.test",
         "test/sql/types/nested/list/test_list_slice_numeric_limits.test",
         "test/sql/types/nested/map/map_from_entries/column_null_entry.test",
@@ -396,7 +433,6 @@
         "test/sql/storage/multiple_clients_checkpoing_dependents.test_slow",
         "test/sql/transactions/transaction_insert_delete_chunks.test",
         "test/sql/update/test_cascading_updates.test",
-        "test/sql/update/test_stress_update_issue_19688.test",
         "test/sql/update/test_update_many_updaters.test",
         "test/sql/update/test_update_many_updaters_nulls.test",
         "test/sql/storage/overflow_strings/null_overflow_string_memory.test"
@@ -563,7 +599,8 @@
       "reason": "Parquet writer / round trip - Iceberg storage type/typeof differences",
       "paths": [
         "test/sql/copy/parquet/writer/writer_round_trip.test_slow",
-        "test/sql/create/create_table_compression.test"
+        "test/sql/create/create_table_compression.test",
+        "test/sql/copy/parquet/writer/parquet_write_signed.test"
       ]
     },
     {
@@ -591,6 +628,7 @@
         "test/sql/explain/explain_execute.test",
         "test/sql/explain/tree_renderer_branches.test",
         "test/sql/optimizer/self_join_aggregate.test",
+        "test/sql/optimizer/test_common_subplan_matching_plan.test",
         "test/sql/optimizer/test_common_subplan_table_filters.test",
         "test/sql/explain/test_explain_table_scan.test",
         "test/sql/function/numeric/test_is_nan.test",
@@ -725,7 +763,8 @@
         "test/sql/insert/test_insert_ignored_syntax.test",
         "test/sql/function/string/test_contains_utf8.test",
         "test/sql/function/string/test_instr_utf8.test",
-        "test/sql/function/string/test_starts_with_function_utf8.test"
+        "test/sql/function/string/test_starts_with_function_utf8.test",
+        "test/sql/update/test_update_from.test"
       ]
     },
     {
@@ -817,7 +856,9 @@
         "test/sql/order/hugeint_order_by_extremes.test",
         "test/sql/types/bignum/test_int_varchar_bignum_compatibility.test",
         "test/sql/types/hugeint/hugeint_multiply.test",
-        "test/sql/types/hugeint/test_hugeint_to_floating_rounding.test"
+        "test/sql/types/hugeint/test_hugeint_to_floating_rounding.test",
+        "test/sql/optimizer/expression/test_move_constants.test",
+        "test/sql/optimizer/expression/test_move_constants_overflow.test"
       ]
     },
     {
@@ -830,7 +871,8 @@
       "reason": "Iceberg widens TINYINT/SMALLINT columns to INTEGER, so arithmetic does not overflow at the native 8-bit or 16-bit bounds",
       "paths": [
         "test/sql/function/numeric/test_unary.test",
-        "test/sql/overflow/table_overflow.test"
+        "test/sql/overflow/table_overflow.test",
+        "test/sql/optimizer/expression/test_negation_limits.test"
       ]
     },
     {
@@ -882,6 +924,7 @@
     {
       "reason": "DuckDB checkpoint / many_checkpoints semantics don't apply to Iceberg",
       "paths": [
+        "test/sql/storage/create_table_checkpoint_lock.test",
         "test/sql/storage/many_checkpoints.test"
       ]
     },
@@ -1418,7 +1461,9 @@
         "test/sql/function/string/test_right.test",
         "test/sql/pivot/pivot_in_boolean.test",
         "test/sql/alter/rename_table/test_rename_table_case.test",
-        "test/sql/subquery/lateral/pg_lateral.test"
+        "test/sql/subquery/lateral/pg_lateral.test",
+        "test/sql/binder/separate_schema_tables.test",
+        "test/sql/transactions/delete_and_drop_in_same_transaction.test"
       ]
     },
     {
@@ -1494,7 +1539,8 @@
         "test/sql/binder/test_implicit_struct_pack.test",
         "test/sql/catalog/function/attached_macro.test",
         "test/sql/parser/unquoted_underscore_digit_identifiers.test",
-        "test/sql/sql_export/dml_statements.test"
+        "test/sql/sql_export/dml_statements.test",
+        "test/sql/cte/test_issue_5673.test"
       ]
     },
     {
@@ -1525,12 +1571,6 @@
       "paths": [
         "test/sql/catalog/test_querying_from_detached_catalog.test",
         "test/sql/peg_parser/transformer/set_statement.test"
-      ]
-    },
-    {
-      "reason": "Approximate aggregate produces different ordering depending on storage layout",
-      "paths": [
-        "test/sql/aggregate/aggregates/approx_top_k.test"
       ]
     },
     {
@@ -1588,6 +1628,7 @@
         "test/sql/copy_database/copy_database_tpch.test_slow",
         "test/sql/cte/materialized/automatic_cte_materialization.test_slow",
         "test/sql/cte/recursive_cte_correlated_complex.test",
+        "test/sql/delete/test_using_delete_duplicates.test",
         "test/sql/detailed_profiler/detailed_tpch_parallel_sf01.test_slow",
         "test/sql/detailed_profiler/detailed_tpch_sf001.test_slow",
         "test/sql/explain/test_explain_analyze_tpch.test_slow",
@@ -1622,7 +1663,11 @@
         "test/sql/types/variant/tpch_test.test",
         "test/sql/types/variant/tpch_test_through_json.test",
         "test/sql/window/test_constant_orderby.test",
-        "test/sql/window/test_window_tpcds.test"
+        "test/sql/window/test_window_tpcds.test",
+        "test/sql/cte/recursive_inline_blocked_source.test",
+        "test/sql/tpch/dbgen_target_tables.test",
+        "test/sql/tpch/dbgen_transaction.test",
+        "test/sql/tpch/tpch_queries_sf.test"
       ]
     },
     {
@@ -1646,7 +1691,8 @@
         "test/sql/aggregate/aggregate_state_export/ordered_aggregate_export_state.test",
         "test/sql/aggregate/aggregate_state_export/test_state_export_quantile.test",
         "test/sql/aggregate/aggregates/lttb.test",
-        "test/sql/aggregate/aggregate_state_export/test_state_export_string_agg.test"
+        "test/sql/aggregate/aggregate_state_export/test_state_export_string_agg.test",
+        "test/sql/aggregate/aggregate_state_export/interval_sum_export_state.test"
       ]
     },
     {
@@ -1665,6 +1711,7 @@
         "test/sql/cte/materialized/cte_runtime_filter_modes.test",
         "test/sql/cte/materialized/cte_runtime_filter_sibling_dependencies.test",
         "test/sql/join/inner/test_join_filter_precedence.test",
+        "test/sql/join/runtime_filter_nested_build_scheduling.test",
         "test/sql/join/runtime_filter_scheduling.test",
         "test/sql/optimizer/instr_zonemap_pruning.test",
         "test/sql/optimizer/late_materialization_table_filters.test",
@@ -1696,10 +1743,9 @@
       ]
     },
     {
-      "reason": "Historical ASan heap-buffer-overflow in shredded VARIANT AnalyzeShred; requires sanitizer recheck before unskipping",
+      "reason": "PRIMARY KEY is not supported on Iceberg tables",
       "paths": [
-        "test/sql/storage/types/variant/index_fetch.test",
-        "test/sql/storage/types/variant/variant_shredded_slice.test"
+        "test/sql/storage/types/variant/index_fetch.test"
       ]
     },
     {
@@ -1854,7 +1900,6 @@
         "test/sql/filter/test_throwing_filter_pushdown.test",
         "test/sql/function/generic/test_barrier.test",
         "test/sql/join/mark/test_null_safe_semi_uncommitted_stats.test",
-        "test/sql/optimizer/barrier_row_group_pruning.test",
         "test/sql/optimizer/cross_column_expression_stats_pruning.test",
         "test/sql/optimizer/secure_view_pushdown_compression.test",
         "test/sql/storage/optimistic_write/optimistic_write_batch_insert_sub_rowgroup.test",
@@ -1945,12 +1990,6 @@
       "reason": "MAP with a NULL/unknown key type reaches the REST server and returns HTTP 500",
       "paths": [
         "test/sql/types/test_null_type.test"
-      ]
-    },
-    {
-      "reason": "Empty VARIANT object key is rewritten to element1 during the Iceberg round-trip",
-      "paths": [
-        "test/sql/storage/types/variant/variant_shredding_empty_keys.test"
       ]
     },
     {
@@ -2068,7 +2107,22 @@
         "test/sql/filter/disjunctive_compressed_filter.test",
         "test/sql/storage/compression/constant/constant_negative_zero.test",
         "test/sql/storage/compression/rle/rle_select_force_fetch_row.test",
-        "test/sql/storage/reclaim_space/test_reclaim_space_update_large_string.test"
+        "test/sql/storage/reclaim_space/test_reclaim_space_update_large_string.test",
+        "test/sql/filter/storage_dictionary_filter_cache.test",
+        "test/sql/join/hash_join/hash_join_probe_filter.test",
+        "test/sql/storage/compression/alp/alp_sampling_ratio.test",
+        "test/sql/storage/compression/bitpacking/bitpacking_delta_for_sparse_update.test",
+        "test/sql/storage/compression/constant/constant_nan_sign.test",
+        "test/sql/storage/compression/dict_fsst/dict_fsst_boolean_selection.test",
+        "test/sql/storage/compression/dict_fsst/dict_fsst_sparse_filter.test",
+        "test/sql/storage/compression/rle/rle_bool.test",
+        "test/sql/storage/compression/rle/rle_null_placeholders.test",
+        "test/sql/storage/compression/rle/struct_rle.test",
+        "test/sql/storage/compression/roaring/roaring_reused_container_state.test",
+        "test/sql/storage/compression/string/inlined_string_comparison.test",
+        "test/sql/storage/types/variant/variant_shredding_depth_limit.test",
+        "test/sql/storage/update/dictionary_reset_updates.test",
+        "test/sql/types/geo/geometry_shred_filter.test"
       ]
     },
     {
@@ -2160,6 +2214,208 @@
         "test/sql/catalog/function/query_table_file_paths.test",
         "test/sql/join/non_inner_join_subquery_binding.test",
         "test/sql/parser/function_chaining.test"
+      ]
+    },
+    {
+      "reason": "Expects approximate quantile aggregation on a native table to exceed the 80 MB memory limit; the fixture query completes",
+      "paths": [
+        "test/sql/aggregate/aggregates/test_approx_quantile.test"
+      ]
+    },
+    {
+      "reason": "Asserts the native scan’s aggregate rewrite, physical operator or filter placement in EXPLAIN; the Iceberg scan produces a different plan",
+      "paths": [
+        "test/sql/aggregate/distinct/rewrite/distinct_ungrouped_filter_plan.test",
+        "test/sql/aggregate/group/perfect_ht_state_layout.test",
+        "test/sql/join/inner/distinctness_statistics_filter.test",
+        "test/sql/optimizer/aggregate_filter_pushdown_plan.test",
+        "test/sql/optimizer/cse_volatile_aggregate_filter.test",
+        "test/sql/optimizer/distinctness_statistics_plan.test",
+        "test/sql/optimizer/join_condition_verification_stats.test",
+        "test/sql/optimizer/join_key_timestamp_domain_order.test",
+        "test/sql/optimizer/predicate_factoring.test",
+        "test/sql/optimizer/scalar_aggregate_merge_plan.test"
+      ]
+    },
+    {
+      "reason": "Creates an Iceberg column with a declared or inferred DECIMAL precision greater than the Iceberg maximum of 38",
+      "paths": [
+        "test/sql/aggregate/sparse_clustered_aggregation.test",
+        "test/sql/copy/csv/csv_wide_decimal_separator.test",
+        "test/sql/settings/max_decimal_width.test",
+        "test/sql/types/decimal/wide_decimal_arithmetic.test",
+        "test/sql/types/decimal/wide_decimal_bounded_statistics.test",
+        "test/sql/types/decimal/wide_decimal_cast_inversion.test",
+        "test/sql/types/decimal/wide_decimal_casts.test",
+        "test/sql/types/decimal/wide_decimal_division_fixed_width_session.test",
+        "test/sql/types/decimal/wide_decimal_literals.test",
+        "test/sql/types/decimal/wide_decimal_review.test",
+        "test/sql/types/decimal/wide_decimal_statistics.test",
+        "test/sql/types/decimal/wide_decimal_storage.test",
+        "test/sql/types/decimal/wide_decimal_to_float_rounding.test",
+        "test/sql/types/decimal/wide_decimal_unbounded_statistics.test",
+        "test/sql/types/decimal/wide_decimal_unbounded_width.test"
+      ]
+    },
+    {
+      "reason": "Iceberg rejects a struct default for a list field with a cast error; the test requires DuckDB’s native struct-mapping binder message",
+      "paths": [
+        "test/sql/alter/struct/add_col_struct_list_default.test",
+        "test/sql/alter/struct/add_col_struct_list_default_checkpoint.test"
+      ]
+    },
+    {
+      "reason": "The fixture schema and native attached database resolve differently from two objects in the native default catalog",
+      "paths": [
+        "test/sql/attach/attach_qualifier_schema_or_database.test",
+        "test/sql/catalog/nested_schema/schema_setting_dotted_name_roundtrip.test"
+      ]
+    },
+    {
+      "reason": "The fixture default schema changes the database and schema names returned by catalog introspection and SQL export",
+      "paths": [
+        "test/sql/catalog/system_functions/system_catalog_scanner_functions.test",
+        "test/sql/sql_export/write_statements.test",
+        "test/sql/tpch/dbgen_search_path_shorthand.test"
+      ]
+    },
+    {
+      "reason": "Expects an unqualified macro from a reopened native database; with the fixture search path the macro is only found under olddb",
+      "paths": [
+        "test/sql/collate/collated_cast_rendering_storage.test"
+      ]
+    },
+    {
+      "reason": "Equal output rows produce different Parquet column-chunk metadata when the source table is Iceberg instead of native DICT_FSST storage",
+      "paths": [
+        "test/sql/copy/parquet/writer/parquet_write_compact_vectors.test"
+      ]
+    },
+    {
+      "reason": "The fixture default catalog exports no t.csv at the native database export path asserted by the test",
+      "paths": [
+        "test/sql/export/export_legacy_options.test"
+      ]
+    },
+    {
+      "reason": "The corrected USE statement expects a missing namespace to fail immediately. Iceberg resolves a non-default namespace on first table access, as exercised by test_request_nonexistent_table.test.",
+      "paths": [
+        "test/sql/parser/recovery_rules/statements.test"
+      ]
+    },
+    {
+      "reason": "USE of a newly attached native database resolves to a namespace under the fixture catalog, so the subsequent unqualified table creation fails",
+      "paths": [
+        "test/sql/filter/rle_filter_fragments.test",
+        "test/sql/function/string/regex_extract_dictionary.test",
+        "test/sql/index/art/insert_update_delete/test_art_delete_empties_buffers.test",
+        "test/sql/join/inner/adaptive_minmax_native_cache.test",
+        "test/sql/join/inner/adaptive_minmax_nullable_cache.test",
+        "test/sql/optimizer/barrier_row_group_pruning.test",
+        "test/sql/optimizer/regex_range_filter.test",
+        "test/sql/table_function/duckdb_columns_wide_decimal.test",
+        "test/sql/types/decimal/wide_decimal_division.test",
+        "test/sql/types/variant/variant_stats_merge_constant.test"
+      ]
+    },
+    {
+      "reason": "An unsigned integer in JSON-backed VARIANT round-trips through Parquet VARIANT as a signed integer",
+      "paths": [
+        "test/sql/function/variant/variant_structure.test"
+      ]
+    },
+    {
+      "reason": "Requires native scan and table names or row-group and intermediate-row metrics in the profiling plan",
+      "paths": [
+        "test/sql/join/runtime_filter_nested_build_scheduling.test",
+        "test/sql/optimizer/interval_arithmetic_zonemap_pruning.test"
+      ]
+    },
+    {
+      "reason": "JSON statement execution in a separate connection cannot resolve the unqualified table in the fixture test namespace",
+      "paths": [
+        "test/sql/json/test_execute_serialized_inner_statement.test",
+        "test/sql/json/test_json_deserialize_invalid_shapes.test"
+      ]
+    },
+    {
+      "reason": "Iceberg does not provide the native list-length, string-length or timestamp bounds required by these statistics and constant-folding assertions",
+      "paths": [
+        "test/sql/optimizer/statistics/list_aggregate_stats_propagation.test",
+        "test/sql/optimizer/statistics/list_length_stats_functions.test",
+        "test/sql/optimizer/statistics/list_length_stats_propagation.test",
+        "test/sql/optimizer/statistics/timestamp_to_time_ns_stats.test",
+        "test/sql/storage/list_length_stats.test",
+        "test/sql/storage/list_length_stats_checkpoint.test",
+        "test/sql/storage/list_length_stats_old_version.test",
+        "test/sql/storage/total_string_length_multi_row_group.test"
+      ]
+    },
+    {
+      "reason": "Opens a read-only database while the fixture on_init creates a namespace",
+      "paths": [
+        "test/sql/order/sort_key_exceeds_statistics.test",
+        "test/sql/storage/compression/dict_fsst/dict_fsst_corrupt_string_length.test",
+        "test/sql/types/enum/enum_corrupt_nested_value.test",
+        "test/sql/types/enum/enum_corrupt_value.test"
+      ]
+    },
+    {
+      "reason": "Expects an Iceberg column comment in duckdb_columns(); the fixture returns NULL on both core revisions",
+      "paths": [
+        "test/sql/peg_parser/escape_string.test"
+      ]
+    },
+    {
+      "reason": "Injects a failure in the native commit or WAL fsync path; the Iceberg REST commit succeeds",
+      "paths": [
+        "test/sql/storage/attach/attach_invalidation_commit.test",
+        "test/sql/storage/drop_commit_failure.test",
+        "test/sql/storage/wal/wal_fsync_failure.test"
+      ]
+    },
+    {
+      "reason": "Asserts native checkpoint block counts or native storage read-ahead task metrics, which Iceberg’s Parquet-backed scan does not publish",
+      "paths": [
+        "test/sql/storage/checkpoint_freed_blocks_await_readers.test",
+        "test/sql/storage/checkpoint_freed_metadata_awaits_readers.test",
+        "test/sql/storage/prefetch/async_native_scan_read_ahead_pruning.test",
+        "test/sql/storage/prefetch/scan_affinity_execution_order.test"
+      ]
+    },
+    {
+      "reason": "The Iceberg scan returns a shredded VARIANT vector where the native storage test requires FLAT_VECTOR",
+      "paths": [
+        "test/sql/storage/types/variant/variant_shredding_long_field_names.test"
+      ]
+    },
+    {
+      "reason": "Parquet VARIANT cannot persist the 40-digit DECIMAL value created by this test",
+      "paths": [
+        "test/sql/types/variant/variant_wide_decimal.test"
+      ]
+    },
+    {
+      "reason": "Expects a concurrent write to fail at the DML statement; Iceberg stages the write and uses optimistic catalog commits. A stale DELETE after a committed UPDATE is rejected at COMMIT on both core revisions.",
+      "paths": [
+        "test/sql/transactions/alter_by_other_transaction_local_storage.test",
+        "test/sql/transactions/delete_update_conflict.test",
+        "test/sql/transactions/update_marker_mask.test",
+        "test/sql/update/test_update_snapshot_versions.test",
+        "test/sql/update/update_unordered_row_ids.test"
+      ]
+    },
+    {
+      "reason": "Asserts common-subplan sharing for pragma_table_info on a native table; an Iceberg table definition produces two scans",
+      "paths": [
+        "test/sql/optimizer/test_common_subplan_repeatability_system.test"
+      ]
+    },
+    {
+      "reason": "Corrected CREATE TABLE statements assert DuckDB's native missing-schema diagnostic. Iceberg quotes the missing schema name, and CTAS can report the missing source table before the missing target schema.",
+      "paths": [
+        "test/sql/parser/recovery_rules/ddl.test",
+        "test/sql/parser/recovery_rules/expressions.test"
       ]
     }
   ]

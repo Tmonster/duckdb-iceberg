@@ -1,5 +1,6 @@
 #include "core/metadata/manifest/iceberg_manifest_list.hpp"
 #include "core/metadata/manifest/iceberg_pending_manifest.hpp"
+#include "core/metadata/manifest/iceberg_root_manifest.hpp"
 
 #include "core/metadata/manifest/iceberg_avro_codec.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -23,10 +24,65 @@
 #include "catalog/rest/api/catalog_utils.hpp"
 #include "duckdb/common/json_document.hpp"
 #include "re2/re2.h"
+#include "rest_catalog/objects/json_utils.hpp"
 
+#include <cmath>
 #include <optional>
 
 namespace duckdb {
+
+IcebergManifestFile IcebergManifestFile::FromRootReference(const string &table_location,
+                                                           const IcebergTableMetadata &metadata,
+                                                           shared_ptr<const IcebergManifestRef> owner,
+                                                           IcebergManifestContentType content) {
+	auto &ref = *owner;
+	if (ref.key_metadata) {
+		throw NotImplementedException("Scanning encrypted Avro %s manifest '%s' is not supported",
+		                              content == IcebergManifestContentType::DATA ? "data" : "delete", ref.location);
+	}
+	if (ref.spec_id && !metadata.FindPartitionSpecById(*ref.spec_id)) {
+		throw InvalidConfigurationException("Avro manifest '%s' references unknown spec_id %d", ref.location,
+		                                    *ref.spec_id);
+	}
+	IcebergManifest descriptor(ref.spec_id.value_or(IcebergPartitionSpec::NO_SPEC_ID), content,
+	                           *ref.tracking.sequence_number);
+	descriptor.first_row_id = ref.tracking.first_row_id;
+	descriptor.min_sequence_number = ref.manifest_info.min_sequence_number;
+	IcebergManifestFile child(IcebergUtils::ResolveTableRelativeLocation(table_location, ref.location),
+	                          ref.file_size_in_bytes, *ref.tracking.snapshot_id, std::move(descriptor));
+	child.root_reference = std::move(owner);
+	return child;
+}
+
+optional<idx_t> IcebergManifestFile::DeclaredEntryCount() const {
+	if (root_reference) {
+		return NumericCast<idx_t>(root_reference->record_count);
+	}
+	if (counts && counts->FilesComplete()) {
+		return *counts->added_files_count + *counts->existing_files_count + *counts->deleted_files_count;
+	}
+	return nullopt;
+}
+
+void IcebergManifestFile::ValidateRootEntryCount(idx_t actual) const {
+	if (root_reference && actual != NumericCast<idx_t>(root_reference->record_count)) {
+		throw InvalidConfigurationException("Avro manifest '%s' has entry count %llu, expected %lld", manifest_path,
+		                                    actual, root_reference->record_count);
+	}
+}
+
+void IcebergManifestFile::ValidateHeader(const IcebergManifestMetadata &header) const {
+	auto min_version = content == IcebergManifestContentType::DELETE ? 2 : 1;
+	if (root_reference && (header.format_version < min_version || header.format_version > 3)) {
+		throw InvalidConfigurationException("Avro manifest '%s' has unsupported format-version %d", manifest_path,
+		                                    header.format_version);
+	}
+	bool check_spec = root_reference ? root_reference->spec_id.has_value() : header.format_version >= 2;
+	if (content != header.content || (check_spec && partition_spec_id != header.partition_spec_id)) {
+		throw InvalidConfigurationException("Manifest file '%s' header does not match its %s descriptor", manifest_path,
+		                                    root_reference ? "root manifest" : "manifest-list");
+	}
+}
 
 string IcebergManifestContentTypeToString(IcebergManifestContentType type) {
 	switch (type) {
@@ -90,23 +146,47 @@ static string GetRequiredMetadataString(const InsertionOrderPreservingMap<Value>
 	return *value;
 }
 
-static optional<int32_t> TryParseSchemaIdFromSchemaJson(const string &schema_json) {
-	JSONParseError error;
-	auto doc = JSONDocument::TryParse(schema_json.c_str(), schema_json.size(), error);
-	if (!doc) {
-		return nullopt;
+static optional<int32_t> FindManifestSchemaId(const string &schema_json, const string &path, int32_t format_version,
+                                              const IcebergTableMetadata &table_metadata) {
+	JSONParseError parse_error;
+	auto doc = JSONDocument::TryParse(schema_json.c_str(), schema_json.size(), parse_error);
+	if (!doc || !doc->GetRoot().IsObject()) {
+		throw InvalidConfigurationException("%s has an invalid 'schema' in its Avro key-value metadata: "
+		                                    "expected a JSON object",
+		                                    ManifestMetadataErrorPrefix(path));
 	}
 	auto root = doc->GetRoot();
-	if (!root.IsValid()) {
-		return nullopt;
+	auto id = root.GetMember("schema-id");
+	if (id.IsValid()) {
+		if (!id.IsInteger() ||
+		    rest_api_objects::json_utils::GetUnsignedInteger(id) > NumericLimits<int32_t>::Maximum()) {
+			throw InvalidConfigurationException("%s has an invalid 'schema-id' in its 'schema' JSON",
+			                                    ManifestMetadataErrorPrefix(path));
+		}
+		return static_cast<int32_t>(rest_api_objects::json_utils::GetUnsignedInteger(id));
 	}
-	auto schema_id_val = root.GetMember("schema-id");
-	if (!schema_id_val.IsInteger()) {
-		return nullopt;
+	if (format_version != 1) {
+		throw InvalidConfigurationException("%s is missing required Avro key-value metadata field 'schema-id' "
+		                                    "and its 'schema' JSON does not contain one",
+		                                    ManifestMetadataErrorPrefix(path));
 	}
-	return static_cast<int32_t>(schema_id_val.GetType() == JSONValueType::SIGNED_INTEGER
-	                                ? schema_id_val.GetSignedInteger()
-	                                : schema_id_val.GetUnsignedInteger());
+	rest_api_objects::Schema schema;
+	auto error = schema.TryFromJSON(root);
+	if (!error.empty()) {
+		throw InvalidConfigurationException("%s has an invalid 'schema' in its Avro key-value metadata: %s",
+		                                    ManifestMetadataErrorPrefix(path), error);
+	}
+	// Parse under the V1 default ID solely to compare the fields. Only a match in the table's
+	// history gives us an ID we can safely use when rewriting the manifest.
+	schema.object_1.schema_id = 0;
+	auto writer_schema = IcebergTableSchema::ParseSchema(schema);
+	optional<int32_t> match;
+	table_metadata.GetSchemas().ForEachSchema([&](const IcebergTableSchema &candidate) {
+		if ((!match || candidate.schema_id < *match) && candidate.Equals(*writer_schema)) {
+			match = candidate.schema_id;
+		}
+	});
+	return match;
 }
 
 //! Parses the 'partition-spec' key: the partition spec a v1 manifest was written with. Partition field ids are
@@ -172,7 +252,7 @@ static int32_t FindManifestPartitionSpecId(const InsertionOrderPreservingMap<Val
 IcebergManifestMetadata IcebergManifestMetadata::FromAvroMetadata(const InsertionOrderPreservingMap<Value> &metadata,
                                                                   const string &path,
                                                                   const IcebergTableMetadata &table_metadata,
-                                                                  int32_t manifest_list_spec_id) {
+                                                                  const IcebergManifest &descriptor) {
 	//! 'format-version' and 'partition-spec-id' are optional in v1 manifests and required from v2, so a manifest
 	//! without 'format-version' is a v1 manifest
 	int32_t format_version = 1;
@@ -181,26 +261,22 @@ IcebergManifestMetadata IcebergManifestMetadata::FromAvroMetadata(const Insertio
 	}
 	bool is_v1_manifest = format_version == 1;
 
-	auto schema_id = TryGetMetadataInt(metadata, "schema-id");
-	if (!schema_id) {
-		auto schema_json = GetRequiredMetadataString(metadata, "schema", path);
-		schema_id = TryParseSchemaIdFromSchemaJson(schema_json);
-		if (!schema_id) {
-			throw InvalidConfigurationException(
-			    "%s is missing required Avro key-value metadata field 'schema-id' and its 'schema' JSON does not "
-			    "contain one",
-			    ManifestMetadataErrorPrefix(path));
-		}
+	optional<int32_t> schema_id;
+	if (HasMetadataKey(metadata, "schema-id")) {
+		schema_id = GetRequiredMetadataInt(metadata, "schema-id", path);
+	} else {
+		schema_id = FindManifestSchemaId(GetRequiredMetadataString(metadata, "schema", path), path, format_version,
+		                                 table_metadata);
 	}
 
 	int32_t partition_spec_id;
 	if (!is_v1_manifest || HasMetadataKey(metadata, "partition-spec-id")) {
 		partition_spec_id = GetRequiredMetadataInt(metadata, "partition-spec-id", path);
 	} else {
-		partition_spec_id = FindManifestPartitionSpecId(metadata, path, table_metadata, manifest_list_spec_id);
+		partition_spec_id = FindManifestPartitionSpecId(metadata, path, table_metadata, descriptor.partition_spec_id);
 	}
 
-	IcebergManifestContentType content = IcebergManifestContentType::DATA;
+	auto content = format_version >= 2 ? descriptor.content : IcebergManifestContentType::DATA;
 	auto content_str = TryGetMetadataString(metadata, "content");
 	if (content_str) {
 		if (*content_str == "data") {
@@ -211,11 +287,16 @@ IcebergManifestMetadata IcebergManifestMetadata::FromAvroMetadata(const Insertio
 			throw InvalidConfigurationException("%s has invalid Avro key-value metadata content '%s'",
 			                                    ManifestMetadataErrorPrefix(path), *content_str);
 		}
-	} else if (format_version > 1) {
-		throw InvalidConfigurationException("%s has invalid Avro key-value metadata, content is missing",
-		                                    ManifestMetadataErrorPrefix(path));
 	}
-	return IcebergManifestMetadata(*schema_id, partition_spec_id, format_version, content);
+	return IcebergManifestMetadata(schema_id, partition_spec_id, format_version, content);
+}
+
+int32_t IcebergManifestMetadata::GetSchemaIdForWrite() const {
+	if (!schema_id) {
+		throw InvalidConfigurationException("Cannot rewrite a V1 manifest whose writer schema is absent from the "
+		                                    "table's schema history");
+	}
+	return *schema_id;
 }
 
 IcebergManifestMetadata IcebergManifestMetadata::FromTableMetadata(const IcebergTableMetadata &table_metadata,
@@ -231,7 +312,7 @@ unordered_map<string, string> GetManifestMetadataMap(const IcebergTableMetadata 
                                                      const IcebergManifestMetadata &manifest_metadata) {
 	unordered_map<string, string> result;
 	result.reserve(6);
-	auto schema_id = manifest_metadata.schema_id;
+	auto schema_id = manifest_metadata.GetSchemaIdForWrite();
 	auto partition_spec_id = manifest_metadata.partition_spec_id;
 	auto format_version = manifest_metadata.format_version;
 	auto content = manifest_metadata.content;
@@ -320,7 +401,7 @@ void IcebergManifest::SetCountsFromEntries(const vector<IcebergManifestEntry> &e
 	}
 }
 
-IcebergManifest IcebergManifest::CreateFromEntries(sequence_number_t sequence_number,
+IcebergManifest IcebergManifest::CreateFromEntries(ClientContext &context, sequence_number_t sequence_number,
                                                    const IcebergTableMetadata &table_metadata,
                                                    const IcebergManifestMetadata &manifest_metadata,
                                                    const vector<IcebergManifestEntry> &manifest_entries,
@@ -359,25 +440,27 @@ IcebergManifest IcebergManifest::CreateFromEntries(sequence_number_t sequence_nu
 	}
 	auto &partition_spec = partition_spec_it->second;
 	if (partition_spec.IsPartitioned()) {
-		auto &target_schema = table_metadata.GetSchemaFromId(manifest_metadata.schema_id);
-		manifest.partitions.Create(table_metadata, target_schema, partition_spec, manifest_entries);
+		auto &target_schema = table_metadata.GetSchemaFromId(manifest_metadata.GetSchemaIdForWrite());
+		manifest.partitions.Create(context, table_metadata, target_schema, partition_spec, manifest_entries);
 	}
 
 	return manifest;
 }
 
-IcebergManifestListEntry IcebergManifestListEntry::CreateForScan(sequence_number_t sequence_number,
+IcebergManifestListEntry IcebergManifestListEntry::CreateForScan(ClientContext &context,
+                                                                 sequence_number_t sequence_number,
                                                                  const IcebergTableMetadata &table_metadata,
                                                                  const IcebergManifestMetadata &manifest_metadata,
                                                                  vector<IcebergManifestEntry> entries) {
-	auto manifest =
-	    IcebergManifest::CreateFromEntries(sequence_number, table_metadata, manifest_metadata, entries, nullopt);
+	auto manifest = IcebergManifest::CreateFromEntries(context, sequence_number, table_metadata, manifest_metadata,
+	                                                   entries, nullopt);
 	return IcebergManifestListEntry(std::move(manifest), manifest_metadata, std::move(entries));
 }
 
-IcebergManifestListEntry IcebergPendingManifest::CreateScanEntry(const IcebergTableMetadata &table_metadata,
+IcebergManifestListEntry IcebergPendingManifest::CreateScanEntry(ClientContext &context,
+                                                                 const IcebergTableMetadata &table_metadata,
                                                                  sequence_number_t sequence_number) const {
-	return IcebergManifestListEntry::CreateForScan(sequence_number, table_metadata, metadata, entries);
+	return IcebergManifestListEntry::CreateForScan(context, sequence_number, table_metadata, metadata, entries);
 }
 
 // Iceberg Java compares UUIDs as two signed longs; DuckDB compares unsigned bytes.
@@ -401,8 +484,19 @@ static Value SerializeUUIDBound(const Value &uuid) {
 	return Value::BLOB(bytes, sizeof(bytes));
 }
 
-void ManifestPartitions::Create(const IcebergTableMetadata &metadata, const IcebergTableSchema &target_schema,
-                                const IcebergPartitionSpec &partition_spec,
+static bool PartitionBoundLessThan(const Value &left, const Value &right) {
+	if (left.type().IsFloating()) {
+		auto l = left.GetValue<double>();
+		auto r = right.GetValue<double>();
+		if (l == 0 && r == 0) {
+			return std::signbit(l) && !std::signbit(r);
+		}
+	}
+	return left < right;
+}
+
+void ManifestPartitions::Create(ClientContext &context, const IcebergTableMetadata &metadata,
+                                const IcebergTableSchema &target_schema, const IcebergPartitionSpec &partition_spec,
                                 const vector<IcebergManifestEntry> &manifest_entries) {
 	if (manifest_entries.empty() || partition_spec.fields.empty()) {
 		return;
@@ -429,22 +523,11 @@ void ManifestPartitions::Create(const IcebergTableMetadata &metadata, const Iceb
 
 	for (auto &entry : manifest_entries) {
 		auto &data_file = entry.data_file;
-		auto data_extended_partition_info = data_file.GetExtendedPartitionInfo(metadata, target_schema);
+		auto data_extended_partition_info =
+		    data_file.GetExtendedPartitionInfo(context, metadata, target_schema, partition_spec);
 		for (idx_t i = 0; i < num_fields; i++) {
-			auto &spec_field = partition_spec.fields[i];
-
-			// Find the partition info entry matching this field's partition_field_id
-			IcebergExtendedPartitionInfo extended_partition_info;
-			bool partition_info_exists = false;
-			for (auto &pi : data_extended_partition_info) {
-				if (pi.field_id == spec_field.partition_field_id) {
-					extended_partition_info = pi;
-					partition_info_exists = true;
-					break;
-				}
-			}
-
-			if (!partition_info_exists || extended_partition_info.value.IsNull()) {
+			auto &extended_partition_info = data_extended_partition_info[i];
+			if (extended_partition_info.value.IsNull()) {
 				field_summary[i].contains_null = true;
 				continue;
 			}
@@ -453,8 +536,7 @@ void ManifestPartitions::Create(const IcebergTableMetadata &metadata, const Iceb
 			auto serialized_type =
 			    extended_partition_info.transform.GetSerializedType(extended_partition_info.source_type);
 
-			// Cast the partition value (stored as VARCHAR) to the correct serialized type so we can compare typed
-			// values
+			// Compare partition values in the manifest schema's type.
 			auto typed_value = extended_partition_info.value.DefaultCastAs(serialized_type);
 
 			if ((serialized_type.id() == LogicalTypeId::FLOAT && Value::IsNan(typed_value.GetValue<float>())) ||
@@ -470,10 +552,10 @@ void ManifestPartitions::Create(const IcebergTableMetadata &metadata, const Iceb
 				signed_max_values[i] = typed_value;
 				initialized[i] = true;
 			} else {
-				if (typed_value < min_values[i]) {
+				if (PartitionBoundLessThan(typed_value, min_values[i])) {
 					min_values[i] = typed_value;
 				}
-				if (typed_value > max_values[i]) {
+				if (PartitionBoundLessThan(max_values[i], typed_value)) {
 					max_values[i] = typed_value;
 				}
 				if (typed_value.type().id() == LogicalTypeId::UUID) {
@@ -509,26 +591,6 @@ void ManifestPartitions::Create(const IcebergTableMetadata &metadata, const Iceb
 			field_summary[i].upper_bound = Value(LogicalType::BLOB);
 			continue;
 		}
-		auto &spec_field = partition_spec.fields[i];
-		// Find one IcebergPartitionInfo entry to get the type info
-		IcebergExtendedPartitionInfo extended_partition_info;
-		bool have_extended_partition_info = false;
-		for (auto &entry : manifest_entries) {
-			auto &data_file = entry.data_file;
-			auto data_extended_partition_info = data_file.GetExtendedPartitionInfo(metadata, target_schema);
-			for (auto &pi : data_extended_partition_info) {
-				if (pi.field_id == spec_field.partition_field_id && !pi.value.IsNull()) {
-					extended_partition_info = pi;
-					have_extended_partition_info = true;
-					break;
-				}
-			}
-			if (have_extended_partition_info) {
-				break;
-			}
-		}
-		D_ASSERT(have_extended_partition_info);
-		auto serialized_type = extended_partition_info.transform.GetSerializedType(extended_partition_info.source_type);
 		// min/max_values already in their partition result value types. We cast those to varchar to serialize them
 		// again unless they are blob (binary or fixed[L]), which already hold the serialized bytes.
 		auto &value_type = min_values[i].type();
@@ -903,6 +965,9 @@ void IcebergManifestList::LoadManifestFiles(const IcebergSnapshotScanInfo &snaps
                                             const IcebergTableMetadata &metadata, ClientContext &context,
                                             vector<IcebergManifestListEntry> &result, IcebergFileSecret file_secret) {
 	auto &snapshot = *snapshot_info.snapshot;
+	if (snapshot.root_manifest) {
+		throw NotImplementedException("Avro manifest-list inspection is not supported for a Parquet root manifest");
+	}
 	if (!snapshot.manifests.empty()) {
 		result.reserve(result.size() + snapshot.manifests.size());
 		for (auto &manifest_path : snapshot.manifests) {
@@ -930,6 +995,9 @@ unique_ptr<IcebergManifestList> IcebergManifestList::Load(const string &iceberg_
                                                           ClientContext &context, const IcebergOptions &options,
                                                           IcebergFileSecret file_secret) {
 	auto &snapshot = *snapshot_info.snapshot;
+	if (snapshot.root_manifest) {
+		throw NotImplementedException("Avro manifest-list inspection is not supported for a Parquet root manifest");
+	}
 	if (!snapshot.sequence_number) {
 		throw InvalidConfigurationException("snapshot.sequence_number is not set");
 	}

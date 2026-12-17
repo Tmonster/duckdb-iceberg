@@ -65,8 +65,8 @@ jobs:
           make nessie-clone
 
       - name: GitHub machine compatibility
-        working-directory: .catalogs/nessie/docker
         run: |
+          cd "$(make -s nessie-repo-dir)/docker"
           # replace $ with $$ in all healthcheck lines, otherwise there are interpolation errors
           # on github machines for some reason
           sed -i '/healthcheck/,/]/ s/\$/$$/g' catalog-auth-s3/docker-compose.yml
@@ -99,8 +99,8 @@ jobs:
         env:
           NESSIE_SERVER_AVAILABLE: 1
         run: |
-          ./build/relassert/test/unittest --order lex "$PWD/test/sql/local/catalog_custom_setup/nessie/*" "exclude:*.test_slow" --list-test-names-only || true
-          ./build/relassert/test/unittest --order lex "$PWD/test/sql/local/catalog_custom_setup/nessie/*" "exclude:*.test_slow"
+          ./build/relassert/test/unittest '"test/sql/local/catalog_custom_setup/nessie/*"~"*.test_slow"' --list-tests
+          ./build/relassert/test/unittest '"test/sql/local/catalog_custom_setup/nessie/*"~"*.test_slow"'
 
       - name: Generate data
         run: |
@@ -110,8 +110,8 @@ jobs:
         env:
           NESSIE_SERVER_AVAILABLE: 1
         run: |
-          ./build/relassert/test/unittest --order lex "$PWD/test/sql/local/catalog_test_config_setup/*" "exclude:*.test_slow" --list-test-names-only || true
-          ./build/relassert/test/unittest --order lex "$PWD/test/sql/local/catalog_test_config_setup/*" "exclude:*.test_slow" --test-config test/configs/nessie.json
+          ./build/relassert/test/unittest '"test/sql/local/catalog_test_config_setup/*"~"*.test_slow"' --list-tests
+          ./build/relassert/test/unittest '"test/sql/local/catalog_test_config_setup/*"~"*.test_slow"' --test-config test/configs/nessie.json
 
       - name: Test reads with PyIceberg and Spark
         run: |

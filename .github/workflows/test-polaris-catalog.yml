@@ -59,22 +59,24 @@ jobs:
           python-version: '3.13'
 
       - name: Setup Polaris
+        id: polaris
         run: |
+          echo "repo=$(make -s polaris-repo-dir)" >> "$GITHUB_OUTPUT"
           make polaris-data
 
       - name: Run Polaris Specific Tests
         env:
           POLARIS_SERVER_AVAILABLE: 1
         run: |
-          ./build/relassert/test/unittest --order lex "$PWD/test/*" "exclude:*.test_slow" --list-test-names-only || true
-          ./build/relassert/test/unittest --order lex "$PWD/test/*" "exclude:*.test_slow"
+          ./build/relassert/test/unittest '"test/*"~"*.test_slow"' --list-tests
+          ./build/relassert/test/unittest '"test/*"~"*.test_slow"'
  
       - name: Run Generic IRC tests
         env:
           POLARIS_SERVER_AVAILABLE: 1
         run: |
-          ./build/relassert/test/unittest --order lex "$PWD/test/sql/local/catalog_test_config_setup/*" "exclude:*.test_slow" --list-test-names-only || true
-          ./build/relassert/test/unittest --order lex "$PWD/test/sql/local/catalog_test_config_setup/*" "exclude:*.test_slow" --test-config test/configs/polaris.json
+          ./build/relassert/test/unittest '"test/sql/local/catalog_test_config_setup/*"~"*.test_slow"' --list-tests
+          ./build/relassert/test/unittest '"test/sql/local/catalog_test_config_setup/*"~"*.test_slow"' --test-config test/configs/polaris.json
 
       - name: Test reads with PyIceberg and Spark
         run: |
@@ -82,11 +84,12 @@ jobs:
           python3 -m pytest -vv test/python --unittest-binary ./build/relassert/test/unittest --test-python-verbosity verbose
 
       - name: Upload Polaris Logs
-        if: always()
+        if: always() && steps.polaris.outputs.repo != ''
         uses: actions/upload-artifact@v4
         with:
           name: polaris-server-logs
           path: |
-            .catalogs/polaris/polaris-server.log
-            .catalogs/polaris/polaris-error.log
+            ${{ steps.polaris.outputs.repo }}/polaris-server.log
+            ${{ steps.polaris.outputs.repo }}/polaris-error.log
+          include-hidden-files: true
           if-no-files-found: ignore

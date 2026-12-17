@@ -1,7 +1,6 @@
 #pragma once
 
 #include "duckdb/function/table_function.hpp"
-#include "iceberg_options.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
 #include "planning/deletes/iceberg_delete_file_scanner.hpp"
 #include "planning/scan_plan/iceberg_scan_task.hpp"
@@ -17,7 +16,6 @@ struct IcebergTaskExecutionContext {
 
 	const IcebergTableMetadata metadata;
 	const IcebergTableSchema &schema;
-	const IcebergOptions options;
 	IcebergDeleteExecutionState deletes;
 };
 
@@ -26,6 +24,8 @@ struct IcebergTaskExecutionContext {
 //! own a separate local scanner.
 class IcebergTaskExecutor {
 public:
+	//! A task that carries its partition tuple (partition_values) is skipped before its file is opened when the table
+	//! filters reject the tuple.
 	IcebergTaskExecutor(ClientContext &context, shared_ptr<IcebergTaskExecutionContext> execution,
 	                    vector<IcebergFileScanTask> tasks, vector<ColumnIndex> column_indexes,
 	                    const TableFilterSet &table_filters, unique_ptr<Expression> row_filter);

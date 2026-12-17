@@ -4,6 +4,77 @@ This repository contains DuckDB's Apache Iceberg extension. It adds support for 
 
 User-facing documentation is available on the [Iceberg extension page](https://duckdb.org/docs/extensions/iceberg).
 
+## Replacing an Iceberg table
+
+`CREATE OR REPLACE TABLE` updates the existing Iceberg table in one catalog
+commit. It keeps the table UUID and storage location. Replacement does not
+issue a catalog `DROP` or purge the old files. Retained snapshots remain
+readable by snapshot ID until they expire.
+
+The new definition sets the schema, partitioning, and sort order. Omitting
+`PARTITIONED BY` or `SORTED BY` makes the table unpartitioned or unsorted,
+respectively. Supplied table properties override existing values, and omitted
+properties keep their values. A replacement can explicitly upgrade the format
+version. A downgrade or a change of table location is rejected.
+
+A replacement without `AS SELECT` clears `main` and leaves no current snapshot.
+`AS SELECT` starts a new lineage with a parentless append snapshot, even when
+the query returns zero rows. Later inserts extend that lineage. To read a
+snapshot from before the replacement, use `AT (VERSION => snapshot_id)`.
+Ancestry-based rollback cannot cross the replacement.
+
+Field IDs follow case-sensitive names, including nested names. On catalogs
+that support table branches and tags, branches read their retained snapshots
+with the current schema, while tags retain the schema of the tagged snapshot.
+On Nessie, replacing a table that has a current snapshot requires publishing
+a new snapshot in the same transaction. Use `AS SELECT ... WHERE false` for
+an empty replacement there.
+
+## V4 appends, deletes, and updates
+
+On a V4-capable REST catalog, create a table with `WITH ('format-version' = 4)`
+or upgrade it with `ALTER TABLE ... SET ('format-version' = 4)`. Each `INSERT INTO`
+publishes a Parquet root. By default, the root can track 1,000 data files directly.
+When another file would exceed the limit, DuckDB writes the full group to an
+immutable Parquet leaf and starts a new group. Existing leaf and legacy Avro
+manifest references carry forward and do not count toward the limit.
+
+Use `SET iceberg_root_manifest_max_inlined_data_files = 10` to change the limit
+for appends on the current connection. Set it to `0` to put every data file in
+a leaf. The next append applies the setting to both existing inline files and
+new files. Earlier snapshots retain their original layout.
+
+Merge-on-read `DELETE` supports data files tracked in the Parquet root, Parquet
+leaves, and legacy Avro data manifests.
+It writes the deleted row positions to a Puffin deletion vector referenced by
+the data file's manifest entry. Later deletes combine the old and new positions
+into one vector per file. Surviving rows keep their row IDs and sequence
+numbers, and earlier snapshots retain their original rows.
+
+For a leaf entry, the new root marks the old entry's position in the leaf's
+`manifest_info.dv` and `tracking.replaced_positions`. A new Parquet leaf holds
+the updated entries. On upgraded tables, the same mechanism applies to legacy
+Avro data manifests, including when `DELETE` creates the first V4 root. The
+new vector incorporates the file's existing deletion vector or applicable
+legacy position deletes. On the root entry for the Avro delete manifest,
+`tracking.deleted_positions` records the positions retired by this snapshot
+and `manifest_info.dv` retains the cumulative mask.
+Other vectors in the same Puffin file and position-delete files shared with
+other data files stay live.
+
+With `write.delete.isolation-level='snapshot'`, a conflicting delete commit
+can retry over concurrent appends, including an append that moved a target
+from the root into a leaf. The delete applies to the rows it originally scanned.
+At the default serializable isolation level, rerun the transaction if another
+writer advances the snapshot. V4 copy-on-write deletes are currently unsupported.
+
+Merge-on-read `UPDATE` writes the replacement rows and the deletion vectors for
+their old positions in one `overwrite` snapshot. It uses the same manifest
+handling as `DELETE`, including on tables upgraded from V2 or V3. Updated rows
+keep their assigned `_row_id` and inherit the new snapshot's sequence number.
+A conflicting commit aborts the update. V4 copy-on-write updates, targets with
+column files, and `UPDATE ... RETURNING` are follow-up work.
+
 ## Tracking written data files
 
 Set `iceberg_store_written_files = true` before a write to collect the data files it
@@ -11,7 +82,7 @@ stages in the connection's temporary table `temp.main.iceberg_written_files`.
 Each row contains `query_id`, `table`, `file_path`, `record_count`,
 `file_size_in_bytes`, `operation`, and `written_at`.
 
-The operation is `INSERT`, `CTAS`, `UPDATE`, `MERGE_INSERT`, `MERGE_UPDATE`,
+The operation is `INSERT`, `INSERT_OVERWRITE`, `CTAS`, `UPDATE`, `MERGE_INSERT`, `MERGE_UPDATE`,
 `COPY_ON_WRITE_DELETE`, or `REWRITE_DATA_FILES`. MERGE's insert and update actions
 share a query ID but have separate operation labels. Operations that write no new
 data files produce no rows.
@@ -38,7 +109,7 @@ the write committed successfully.
 
 ## Row lineage inside transactions
 
-For format version 3 tables, rows inserted within a transaction have NULL `_row_id`
+For format version 3 and 4 tables, rows inserted within a transaction have NULL `_row_id`
 and `_last_updated_sequence_number` until commit. An UPDATE preserves an already
 assigned `_row_id`, including through repeated updates in the same transaction,
 but its new `_last_updated_sequence_number` remains NULL until commit. Rows from
@@ -49,6 +120,44 @@ then updated within one transaction can receive a different `_row_id` in each
 of those snapshots: the updates cannot preserve an ID that has not been assigned
 yet. After commit, further updates preserve its assigned ID. Use a business key
 to identify pending rows, rather than relying on their nullable lineage columns.
+
+A copy-on-write DELETE, UPDATE or MERGE must preserve the lineage of surviving
+rows in the files it rewrites. If an earlier v3 snapshot in the transaction still
+needs to assign a survivor's row ID or last update sequence, commit the earlier
+changes before running the statement. Removing a whole file or rewriting only
+rows with assigned lineage is supported in the same transaction.
+
+## Columns named like row lineage columns
+
+Iceberg tables can have columns named `_row_id` or `_last_updated_sequence_number`.
+On format version 3 and later, a scan that references such a table column gets a
+binder error. This includes `SELECT *` and references in predicates, in any
+letter case. An update that copies the old column value into a replacement row
+also reads it. You can still select other columns and use `count(*)`.
+
+A write also fails if it needs to store a lineage field with the same name as
+a table column. For example, a copy-on-write delete that rewrites surviving
+rows needs both lineage fields. Appends, `DELETE FROM t` without a predicate,
+and `TRUNCATE t` can run on the original schema. To read the conflicting table
+column or run a rewrite, rename it first, for example with
+`ALTER TABLE t RENAME COLUMN _row_id TO original_row_id`. You can then select
+`original_row_id` for the stored values and `_row_id` for Iceberg row IDs.
+
+## Reading and writing manifest bitmaps
+
+`COPY ... (FORMAT mumbling)` writes one Mumbling v1 bitmap from a single integer column of
+manifest-entry positions. Positions can arrive in any order and duplicates set the same bit.
+Valid positions range from 0 through 2,097,151. COPY rejects NULL positions and an empty input
+produces an empty bitmap.
+
+```sql
+COPY (VALUES (522), (5), (522)) TO 'positions.mumbling' (FORMAT mumbling);
+SELECT position FROM read_mumbling('positions.mumbling') ORDER BY position;
+-- 5, 522
+```
+
+`read_mumbling` also accepts a `BLOB`, such as the `deleted_positions` or `replaced_positions`
+value from a V4 manifest. Both forms return one `UINTEGER` row per set position.
 
 ## Development setup
 
@@ -74,7 +183,7 @@ Catalog-backed tests and test-data generation have additional requirements:
 - Python 3 and the packages in `scripts/requirements.txt`
 - Java compatible with the selected PySpark runtime
 - Docker and Docker Compose for the local REST catalogs
-- Git for catalog repositories cloned under `.catalogs/`
+- Git for the Lakekeeper, Nessie, and Polaris repositories
 
 The catalog data targets create `.venv-spark4` and install the pinned Python requirements automatically. `make install_requirements` installs those requirements into the currently active Python environment instead.
 
@@ -154,10 +263,14 @@ The catalog targets start local services, generate compatible Iceberg test data,
 | Apache Gravitino | `make gravitino` | `make gravitino-data` | Uses the standalone Gravitino REST server and SeaweedFS Compose setup in `scripts/gravitino/`; may add `seaweedfs` to `/etc/hosts` with `sudo` |
 | Lakekeeper | `make lakekeeper` | `make lakekeeper-data` | Clones a pinned revision, applies the repository patch, and may add `seaweedfs` to `/etc/hosts` with `sudo` |
 | Nessie | `make nessie` | `make nessie-data` | Uses Nessie's `catalog-auth-s3` Compose setup |
-| Apache Polaris | `make polaris` | `make polaris-data` | Clones the `release/1.4.x` branch and uses its RustFS quickstart |
+| Apache Polaris | `make polaris` | `make polaris-data` | Uses the RustFS quickstart from a pinned revision |
 | Test-only v2/v3 mock | `make mock` | Not required | Python standard library and local warehouse; [SQL testing and skip policy](scripts/mock_rest_catalog/README.md) |
 
-Starting a catalog stops the catalog currently named in `.catalogs/.active_catalog`. To stop one explicitly, use `make <catalog>-stop`. Catalog clones, runtime state, and generated data are kept in ignored directories.
+Lakekeeper, Nessie, and Polaris checkouts live under `~/.duckdb-iceberg/catalogs/`. Worktrees share a checkout when they use the same upstream commit and Compose patch. Use `make -s <catalog>-repo-dir` to print its path, or set `CATALOG_REPOS_DIR` to choose another root.
+
+`make <catalog>-clone` creates the shared checkout on first use. To reuse an existing `.catalogs/<catalog>` clone, move it to the printed path while its services are stopped and after verifying that its commit and patch match.
+
+Each worktree keeps its active-catalog marker, mock runs, and generated test data locally. Starting a catalog stops the one named in that worktree's `.catalogs/.active_catalog`. The Docker services use fixed host ports, so stop the running catalog with `make <catalog>-stop` before switching to another worktree's catalog.
 
 To generate only the data needed by one registered generator, pass a pytest `-k` expression through `TEST`:
 

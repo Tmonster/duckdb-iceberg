@@ -47,12 +47,11 @@ bool IcebergTableSet::FillEntry(ClientContext &context, IcebergTable &table) {
 	if (prefetch) {
 		IcebergLoadTableOp::Result prefetched;
 		shared_ptr<IcebergTableLoad> prefetched_load;
-		if (prefetch->TryTakeResult(table.GetTableKey(), prefetched, prefetched_load)) {
+		if (prefetch->TryTakeResult(table.GetEntryId(), prefetched, prefetched_load)) {
 			return ApplyLoadResult(context, table, std::move(prefetched), *prefetched_load);
 		}
 	}
-	auto load = backend.CreateTableLoad(context, IcebergEntryId(IcebergNamespace(schema.namespace_items), table.name),
-	                                    table.GetTableKey());
+	auto load = backend.CreateTableLoad(table.GetEntryId());
 	auto result = load->Execute(context);
 	return ApplyLoadResult(context, table, std::move(result), *load);
 }
@@ -63,8 +62,11 @@ bool IcebergTableSet::TryFillEntryFromCache(ClientContext &context, IcebergTable
 		return true;
 	}
 
-	auto &backend = catalog.Cast<IcebergCatalog>().GetBackend();
-	auto cached_result = backend.GetCachedTable(context, table.GetTableKey());
+	auto cache = catalog.Cast<IcebergCatalog>().GetBackend().GetTableCache();
+	if (!cache) {
+		return false;
+	}
+	auto cached_result = cache->GetCachedTable(context, table.GetEntryId());
 	if (!cached_result) {
 		return false;
 	}
@@ -83,13 +85,7 @@ bool IcebergTableSet::ApplyLoadResult(ClientContext &context, IcebergTable &tabl
 		}
 		result.error->Throw();
 	}
-	auto load_table_result = result.value;
-	table.InitializeFromCatalogResponse(context, load_table_result);
-	// A rejected result must not become the local table's cache identity.
-	table.initialization_source = nullptr;
-	if (load.Publish(std::move(result.value))) {
-		table.initialization_source = load_table_result;
-	}
+	table.InitializeFromCatalogResponse(context, std::move(result.value), load);
 	return true;
 }
 
@@ -111,11 +107,11 @@ void WarnRefusedListing(ClientContext &context, const IcebergCatalogError &error
 
 void WarnTableLoadFailure(ClientContext &context, IcebergTable &table, const ErrorData &error) {
 	DUCKDB_LOG_WARNING(context, "Could not resolve the columns of Iceberg table '%s' while listing: %s",
-	                   table.GetTableKey(), error.RawMessage());
+	                   table.GetEntryId().ToString(), error.RawMessage());
 }
 
 optional_ptr<IcebergTable> GetVisibleTable(IcebergTransaction &transaction, IcebergTable &listed_table) {
-	auto state = transaction.GetLatestTableState(listed_table.GetTableKey());
+	auto state = transaction.GetLatestTableState(listed_table.GetEntryId());
 	if (!state) {
 		return listed_table;
 	}
@@ -141,7 +137,7 @@ void IcebergTableSet::ScanEagerEntries(ClientContext &context, const std::functi
 	auto schedule_next = [&]() {
 		context.InterruptCheck();
 		auto &table = *entry->second;
-		transaction.tables[table.GetTableKey()] = entry->second;
+		transaction.tables[table.GetEntryId()] = entry->second;
 		++entry;
 		auto load = make_uniq<PendingTableLoad>(table);
 		bool needs_load = false;
@@ -152,9 +148,7 @@ void IcebergTableSet::ScanEagerEntries(ClientContext &context, const std::functi
 			WarnTableLoadFailure(context, table, ErrorData(ex));
 		}
 		if (needs_load) {
-			load->load = backend.CreateTableLoad(
-			    context, IcebergEntryId(IcebergNamespace(table.schema.namespace_items), table.name),
-			    table.GetTableKey());
+			load->load = backend.CreateTableLoad(table.GetEntryId());
 			load->result = executor.Schedule(IcebergLoadTableOp {load->load});
 		}
 		pending.push_back(std::move(load));
@@ -237,7 +231,7 @@ void IcebergTableSet::Scan(ClientContext &context, const std::function<void(Cata
 	auto &transaction = IcebergTransaction::Get(context, catalog);
 	for (auto &entry : entries) {
 		auto &table = *entry.second;
-		transaction.tables[table.GetTableKey()] = entry.second;
+		transaction.tables[table.GetEntryId()] = entry.second;
 		auto visible_table = GetVisibleTable(transaction, table);
 		if (visible_table) {
 			callback(GetScanEntry(*visible_table));
@@ -273,7 +267,7 @@ void IcebergTableSet::DropEntry(ClientContext &context, DropInfo &info, bool del
 
 	// Add the table to the transaction's deleted tables.
 	auto &transaction = IcebergTransaction::Get(context, catalog).Cast<IcebergTransaction>();
-	auto &table = transaction.DeleteTable(*entry->second);
+	auto &table = transaction.DeleteTable(context, *entry->second);
 	//! FIXME: Schema versions point back to their IcebergTable and must be reinitialized after the copy.
 	table.InitSchemaVersions();
 }
@@ -294,8 +288,8 @@ void IcebergTableSet::RenameEntry(const string &name, const string &new_name, Ic
 
 void IcebergTableSet::LoadEntriesInternal(ClientContext &context) {
 	auto &iceberg_transaction = IcebergTransaction::Get(context, catalog);
-	bool schema_listed = iceberg_transaction.listed_schemas.find(schema.name.GetIdentifierName()) !=
-	                     iceberg_transaction.listed_schemas.end();
+	bool schema_listed =
+	    iceberg_transaction.listed_schemas.find(schema.GetNamespaceKey()) != iceberg_transaction.listed_schemas.end();
 	if (schema_listed) {
 		return;
 	}
@@ -310,7 +304,7 @@ void IcebergTableSet::LoadEntriesInternal(ClientContext &context) {
 	}
 	if (tables.error) {
 		// Catalog discovery can skip inaccessible schemas; explicit schema lookups must surface the error.
-		bool allow_forbidden = !iceberg_transaction.looked_up_entries.count(schema.name.GetIdentifierName());
+		bool allow_forbidden = !iceberg_transaction.looked_up_entries.count(schema.GetNamespaceKey());
 		if (!allow_forbidden || tables.error->status != IcebergCatalogStatus::FORBIDDEN) {
 			tables.error->Throw();
 		}
@@ -319,7 +313,7 @@ void IcebergTableSet::LoadEntriesInternal(ClientContext &context) {
 		return;
 	}
 	ApplyListResult(std::move(tables.value));
-	iceberg_transaction.listed_schemas.insert(schema.name.GetIdentifierName());
+	iceberg_transaction.listed_schemas.insert(schema.GetNamespaceKey());
 }
 
 void IcebergTableSet::ApplyListResult(vector<IcebergListedEntry> tables) {
@@ -346,8 +340,9 @@ void IcebergTableSet::ApplyListResult(vector<IcebergListedEntry> tables) {
 	}
 }
 
-static Value ParseTableProperty(TableFunctionBinder &binder, ClientContext &context, const ParsedExpression &expr_ref,
-                                const string &property_name, const LogicalType &type) {
+Value IcebergTableSet::ParseTableProperty(TableFunctionBinder &binder, ClientContext &context,
+                                          const ParsedExpression &expr_ref, const string &property_name,
+                                          const LogicalType &type) {
 	auto expr = expr_ref.Copy();
 	auto bound_expr = binder.Bind(expr);
 	if (bound_expr->HasParameter()) {
@@ -380,6 +375,7 @@ IcebergTable &IcebergTableSet::CreateNewEntry(ClientContext &context, IcebergCat
                                               IcebergSchemaEntry &schema, CreateTableInfo &info) {
 	auto &iceberg_transaction = IcebergTransaction::Get(context, catalog);
 	auto &backend = catalog.GetBackend();
+	auto &alter_update = iceberg_transaction.GetOrCreateAlter();
 
 	auto binder = Binder::CreateBinder(context);
 	TableFunctionBinder property_binder(*binder, context, "format-version");
@@ -395,8 +391,8 @@ IcebergTable &IcebergTableSet::CreateNewEntry(ClientContext &context, IcebergCat
 		if (iceberg_version.GetIndex() < 1) {
 			throw InvalidInputException("The lowest supported iceberg version is 1!");
 		}
-		if (iceberg_version.GetIndex() > MAX_ICEBERG_FORMAT_VERSION) {
-			throw InvalidInputException("The highest supported iceberg version is %d!", MAX_ICEBERG_FORMAT_VERSION);
+		if (iceberg_version.GetIndex() > MAX_ICEBERG_APPEND_VERSION) {
+			throw InvalidInputException("The highest supported iceberg version is %d!", MAX_ICEBERG_APPEND_VERSION);
 		}
 	} else {
 		Value default_version_value;
@@ -450,20 +446,23 @@ IcebergTable &IcebergTableSet::CreateNewEntry(ClientContext &context, IcebergCat
 	new_table.properties = bootstrap_metadata.table_properties;
 	new_table.location = bootstrap_metadata.location;
 	new_table.namespace_properties = [&]() -> const case_insensitive_map_t<string> & {
-		schema.LoadProperties(context);
-		return schema.schema_info.properties;
+		return IcebergTransaction::Get(context, catalog).GetSchemaProperties(context, schema);
 	};
 
-	IcebergEntryId id(IcebergNamespace(schema.namespace_items), table_name);
+	auto id = schema.GetEntryId(table_name);
+	// An eager create can publish immediately. Check the additional table before calling the backend.
+	iceberg_transaction.ValidateCommit(IcebergCatalogChange::UPDATE_TABLE);
 	auto created = backend.CreateTable(context, id, new_table);
 
-	auto key = IcebergTable::GetTableKey(catalog, schema.namespace_items, table_name);
 	if (created.exists_in_catalog) {
-		iceberg_transaction.TableCreatedInCatalog(key, id, created.initial);
+		iceberg_transaction.TableCreatedInCatalog(id, created.initial);
 	}
-	auto &alter_update = iceberg_transaction.GetOrCreateAlter();
-	auto &table_info = alter_update.CreateTable(key, IcebergTable(catalog, schema, table_name, created.initial));
-	backend.OnTableCreated(key, created.initial);
+	auto &table_info = alter_update.CreateTable(id, IcebergTable(catalog, schema, table_name, created.initial));
+	// Only tables already published in the catalog (eager creates) are visible to other transactions before commit.
+	auto cache = backend.GetTableCache();
+	if (cache && created.exists_in_catalog) {
+		cache->OnTableCreated(id, created.initial);
+	}
 
 	auto &transaction_data = table_info.GetOrCreateTransactionData(iceberg_transaction);
 	if (created.needs_assert_create) {
@@ -484,18 +483,18 @@ IcebergTable &IcebergTableSet::CreateNewEntry(ClientContext &context, IcebergCat
 	transaction_data.TableSetLocation();
 	transaction_data.TableSetProperties(table_info.GetMetadata().table_properties);
 
-	iceberg_transaction.SetLatestTableState(key, IcebergTableStatus::ALIVE);
+	iceberg_transaction.SetLatestTableState(id, IcebergTableStatus::ALIVE);
 	return table_info;
 }
 
-static void ReplaceSortOrder(IcebergTransaction &transaction, IcebergTable &table_info,
+static void ReplaceSortOrder(ClientContext &context, IcebergTransaction &transaction, IcebergTable &table_info,
                              const vector<unique_ptr<ParsedExpression>> &sort_keys, const IcebergTableSchema &schema) {
 	vector<OrderByNode> orders;
 	orders.reserve(sort_keys.size());
 	for (auto &key : sort_keys) {
 		orders.emplace_back(OrderType::ORDER_DEFAULT, OrderByNullType::ORDER_DEFAULT, key->Copy());
 	}
-	table_info.SetSortedBy(transaction, orders, schema);
+	table_info.SetSortedBy(context, transaction, orders, schema);
 }
 
 void IcebergTableSet::ReplaceDefinition(ClientContext &context, IcebergTable &table_info, const CreateTableInfo &info) {
@@ -516,8 +515,8 @@ void IcebergTableSet::ReplaceDefinition(ClientContext &context, IcebergTable &ta
 		if (format_version < 1) {
 			throw InvalidInputException("The lowest supported iceberg version is 1!");
 		}
-		if (format_version > MAX_ICEBERG_FORMAT_VERSION) {
-			throw InvalidInputException("The highest supported iceberg version is %d!", MAX_ICEBERG_FORMAT_VERSION);
+		if (format_version > MAX_ICEBERG_WRITE_VERSION) {
+			throw InvalidInputException("The highest supported iceberg version is %d!", MAX_ICEBERG_WRITE_VERSION);
 		}
 		auto current_version = NumericCast<int32_t>(metadata.iceberg_version);
 		if (format_version < current_version) {
@@ -559,20 +558,26 @@ void IcebergTableSet::ReplaceDefinition(ClientContext &context, IcebergTable &ta
 	auto new_schema = IcebergCreateTableRequest::CreateIcebergSchema(context, metadata, info.columns, &info.constraints,
 	                                                                 last_column_id);
 	last_column_id = IcebergCreateTableRequest::AssignReplacementFieldIds(*new_schema, metadata);
-	transaction_data.TableAddAssertLastAssignedFieldId();
+	transaction_data.assert_last_assigned_field_id = true;
 	metadata.last_column_id = NumericCast<idx_t>(last_column_id);
 	IntroduceNewSchema(context, table_info, transaction_data, std::move(new_schema), false);
 	auto &current_schema = metadata.GetLatestSchema();
 
 	// Partitioning and sort order do not carry over from the replaced definition.
 	table_info.SetPartitionedBy(iceberg_transaction, info.partition_keys, current_schema);
-	ReplaceSortOrder(iceberg_transaction, table_info, info.sort_keys, current_schema);
+	ReplaceSortOrder(context, iceberg_transaction, table_info, info.sort_keys, current_schema);
 
 	if (!properties.empty()) {
 		for (auto &property : properties) {
 			metadata.table_properties[property.first] = property.second;
 		}
 		transaction_data.TableSetProperties(properties);
+		auto comment = properties.find("comment");
+		if (comment != properties.end()) {
+			for (auto &version : table_info.schema_versions) {
+				version.second->comment = Value(comment->second);
+			}
+		}
 	}
 }
 
@@ -600,8 +605,8 @@ optional_ptr<CatalogEntry> IcebergTableSet::GetEntry(ClientContext &context, con
 	auto &iceberg_transaction = IcebergTransaction::Get(context, catalog);
 	const auto &table_name = lookup.GetEntryName();
 	// first check transaction entries
-	const auto table_key = IcebergTable::GetTableKey(ic_catalog, schema.namespace_items, table_name);
-	auto latest_state = iceberg_transaction.GetLatestTableState(table_key);
+	const auto table_id = schema.GetEntryId(table_name);
+	auto latest_state = iceberg_transaction.GetLatestTableState(table_id);
 
 	auto at = lookup.GetAtClause();
 	if (latest_state) {
@@ -630,7 +635,7 @@ optional_ptr<CatalogEntry> IcebergTableSet::GetEntry(ClientContext &context, con
 	auto &table_info = *new_version;
 	if (!FillEntry(context, table_info)) {
 		//! The table doesn't exist in the catalog
-		iceberg_transaction.SetLatestTableState(table_key, IcebergTableStatus::MISSING);
+		iceberg_transaction.SetLatestTableState(table_id, IcebergTableStatus::MISSING);
 		return nullptr;
 	}
 
@@ -638,10 +643,10 @@ optional_ptr<CatalogEntry> IcebergTableSet::GetEntry(ClientContext &context, con
 		annotated_lock_guard<annotated_mutex> l(entry_lock);
 		entries[table_name] = new_version;
 	}
-	iceberg_transaction.tables[table_key] = new_version;
+	iceberg_transaction.tables[table_id] = new_version;
 	auto &state = iceberg_transaction.SetCatalogTableState(new_version);
-	if (iceberg_transaction.StartedBefore(table_info.GetMetadata().last_updated_ms)) {
-		state.GetOrCreateTransactionInfo(iceberg_transaction);
+	if (iceberg_transaction.StartedBefore(context, table_info.GetMetadata().last_updated_ms)) {
+		state.GetOrCreateTransactionInfo(context);
 	}
 	return state.GetInfo().GetSchemaVersion(at);
 }
@@ -650,8 +655,7 @@ optional_ptr<CatalogEntry> IcebergTableSet::GetEntry(ClientContext &context, con
 
 const unordered_set<string> &IcebergTableSet::LoadViewEntries(ClientContext &context) {
 	auto &transaction = IcebergTransaction::Get(context, catalog);
-	auto &schema_name = schema.name.GetIdentifierName();
-	auto existing = transaction.listed_views.find(schema_name);
+	auto existing = transaction.listed_views.find(schema.GetNamespaceKey());
 	if (existing != transaction.listed_views.end()) {
 		return existing->second;
 	}
@@ -683,31 +687,29 @@ const unordered_set<string> &IcebergTableSet::ApplyViewListResult(ClientContext 
 	for (auto &view : views) {
 		names.insert(view.name);
 	}
-	return transaction.listed_views.emplace(schema.name.GetIdentifierName(), std::move(names)).first->second;
+	return transaction.listed_views.emplace(schema.GetNamespaceKey(), std::move(names)).first->second;
 }
 
 bool IcebergTableSet::TryGetLocalViewEntry(ClientContext &context, const string &view_name,
                                            optional_ptr<CatalogEntry> &entry) {
 	entry = nullptr;
-	auto &ic_catalog = catalog.Cast<IcebergCatalog>();
 	auto &iceberg_transaction = IcebergTransaction::Get(context, catalog);
-	auto view_key = IcebergTable::GetTableKey(ic_catalog, schema.namespace_items, view_name);
-	auto created_it = iceberg_transaction.created_views.find(view_key);
-	// A staged replacement is visible after DROP/CREATE in the same transaction.
-	if (created_it == iceberg_transaction.created_views.end() && iceberg_transaction.deleted_views.count(view_key)) {
+	auto view_id = schema.GetEntryId(view_name);
+	if (iceberg_transaction.deleted_views.count(view_id)) {
 		return true;
 	}
 
-	auto cached_it = iceberg_transaction.views.find(view_key);
+	auto cached_it = iceberg_transaction.views.find(view_id);
 	if (cached_it != iceberg_transaction.views.end()) {
 		entry = cached_it->second.get();
 		return true;
 	}
 
+	auto created_it = iceberg_transaction.created_views.find(view_id);
 	if (created_it != iceberg_transaction.created_views.end()) {
 		auto view_entry = make_uniq<ViewCatalogEntry>(catalog, schema, *created_it->second);
 		auto result = view_entry.get();
-		iceberg_transaction.views.emplace(view_key, std::move(view_entry));
+		iceberg_transaction.views.emplace(view_id, std::move(view_entry));
 		entry = result;
 		return true;
 	}
@@ -726,14 +728,14 @@ optional_ptr<CatalogEntry> IcebergTableSet::GetViewEntry(ClientContext &context,
 		return nullptr;
 	}
 
-	IcebergNamespace ns(schema.namespace_items);
+	auto id = schema.GetEntryId(view_name);
 	// Apply the same file-path probe handling as table lookup, after local view resolution.
 	if (view_name.find_first_of("/\\") != string::npos && backend.Capabilities().list_views &&
-	    EntryMissingFromListing(context, backend.ListEntries(context, ns, IcebergEntryKind::VIEW), view_name)) {
+	    EntryMissingFromListing(context, backend.ListEntries(context, id.ns, IcebergEntryKind::VIEW), view_name)) {
 		return nullptr;
 	}
 
-	return ApplyViewLoadResult(context, view_name, backend.LoadView(context, IcebergEntryId(ns, view_name)));
+	return ApplyViewLoadResult(context, view_name, backend.LoadView(context, id));
 }
 
 optional_ptr<CatalogEntry> IcebergTableSet::ApplyViewLoadResult(ClientContext &context, const string &view_name,
@@ -819,8 +821,7 @@ optional_ptr<CatalogEntry> IcebergTableSet::ApplyViewLoadResult(ClientContext &c
 	}
 	auto result = view_entry.get();
 	auto &iceberg_transaction = IcebergTransaction::Get(context, catalog);
-	auto view_key = IcebergTable::GetTableKey(catalog.Cast<IcebergCatalog>(), schema.namespace_items, view_name);
-	iceberg_transaction.views.emplace(view_key, std::move(view_entry));
+	iceberg_transaction.views.emplace(schema.GetEntryId(view_name), std::move(view_entry));
 	return result;
 }
 
@@ -829,9 +830,8 @@ void IcebergTableSet::ScanViews(ClientContext &context, const std::function<void
 	auto names = LoadViewEntries(context);
 	auto &transaction = IcebergTransaction::Get(context, catalog);
 	for (auto &created : transaction.created_views) {
-		auto &info = *created.second;
-		if (info.GetQualifiedName().Schema() == schema.name) {
-			names.insert(info.GetViewName().GetIdentifierName());
+		if (created.first.ns.levels == schema.namespace_items) {
+			names.insert(created.first.name);
 		}
 	}
 	struct PendingViewLoad {
@@ -851,8 +851,7 @@ void IcebergTableSet::ScanViews(ClientContext &context, const std::function<void
 		// Keep file-path probes on the ordinary lookup path, including their listing checks.
 		if (!TryGetLocalViewEntry(context, load.name, local) && load.name.find_first_of("/\\") == string::npos &&
 		    backend.Capabilities().load_views) {
-			load.result = executor.Schedule(
-			    IcebergLoadViewOp {IcebergEntryId(IcebergNamespace(schema.namespace_items), load.name)});
+			load.result = executor.Schedule(IcebergLoadViewOp {schema.GetEntryId(load.name)});
 		}
 		pending.push_back(std::move(load));
 	};

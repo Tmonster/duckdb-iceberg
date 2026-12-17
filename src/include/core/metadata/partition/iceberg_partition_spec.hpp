@@ -43,6 +43,8 @@ private:
 
 struct IcebergPartitionSpec {
 public:
+	//! A V4 data file can explicitly have no partition spec.
+	static constexpr int32_t NO_SPEC_ID = -1;
 	IcebergPartitionSpec(int32_t spec_id) : spec_id(spec_id) {
 	}
 
@@ -59,6 +61,8 @@ public:
 	const IcebergPartitionSpecField &GetFieldBySourceId(idx_t source_id) const;
 	optional_ptr<const IcebergPartitionSpecField> TryGetFieldBySourceId(idx_t source_id) const;
 	JSONMutableValue ToJSON(JSONWriter &writer) const;
+	//! The spec's 'fields' array, which is also the legacy 'partition-spec' of v1 table metadata
+	JSONMutableValue FieldsToJSON(JSONWriter &writer) const;
 	string FieldsToJSONString() const;
 	const vector<IcebergPartitionSpecField> &GetFields() const;
 	//! Spec compatibility: ordered source IDs, full transforms, and field names must match.
@@ -68,9 +72,6 @@ public:
 	//! Assign non-conflicting names to new fields (IDs >= first_new_field_id), preserving reused labels.
 	//! Generated names also avoid schema collisions for Java catalog compatibility.
 	void FinalizeFieldNames(const IcebergTableSchema &schema, idx_t first_new_field_id);
-
-private:
-	JSONMutableValue FieldsToJSON(JSONWriter &writer) const;
 
 public:
 	int32_t spec_id;

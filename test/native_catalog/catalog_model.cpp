@@ -260,10 +260,10 @@ Json Catalog::Create(const Namespace &ns, const Json &body) {
 	int64_t version = 2;
 	if (properties.Has("format-version")) {
 		auto text = properties.At("format-version").String();
-		if (text != "2" && text != "3") {
-			Unsupported("The mock implements format-version 2 and 3");
+		if (text != "2" && text != "3" && text != "4") {
+			Unsupported("The native mock implements format-version 2 through 4");
 		}
-		version = text == "3" ? 3 : 2;
+		version = std::stoll(text);
 		properties.Erase("format-version");
 	}
 	if (!body.Get("location").IsNull() && !body.At("location").String().empty()) {
@@ -304,7 +304,7 @@ Json Catalog::Create(const Namespace &ns, const Json &body) {
 	                              {"last-sequence-number", int64_t(0)},
 	                              {"snapshot-log", Json::Array()},
 	                              {"metadata-log", Json::Array()}});
-	if (version == 3) {
+	if (version >= 3) {
 		metadata["next-row-id"] = int64_t(0);
 	}
 	Validate(metadata);
@@ -321,7 +321,7 @@ void Catalog::Validate(const Json &metadata) const {
 	for (auto &schema : metadata.At("schemas").Items()) {
 		ValidateType(schema, version);
 	}
-	if (version == 3) {
+	if (version >= 3) {
 		RowID(metadata.At("next-row-id"));
 	}
 	auto &schema = FindID(metadata.At("schemas"), "schema-id", metadata.At("current-schema-id").Integer());
@@ -462,14 +462,14 @@ void Catalog::Apply(Json &metadata, const Json &update, map<string, int64_t> &la
 		}
 	} else if (action == "upgrade-format-version") {
 		auto version = update.At("format-version").Integer();
-		if (version != 2 && version != 3) {
-			Unsupported("The mock implements format-version 2 and 3");
+		if (version < 2 || version > 4) {
+			Unsupported("The native mock implements format-version 2 through 4");
 		}
 		auto old = metadata.At("format-version").Integer();
 		if (version < old) {
 			Invalid("Cannot downgrade a table's format-version");
 		}
-		if (old == 2 && version == 3) {
+		if (old == 2 && version >= 3) {
 			metadata["next-row-id"] = int64_t(0);
 		}
 		metadata["format-version"] = version;
@@ -586,9 +586,17 @@ void Catalog::Apply(Json &metadata, const Json &update, map<string, int64_t> &la
 		if (operation != "append" && operation != "replace" && operation != "overwrite" && operation != "delete") {
 			Invalid("Unknown snapshot operation");
 		}
-		snapshot.At("manifest-list").String();
+		auto version = metadata.At("format-version").Integer();
+		if (version == 4) {
+			if (snapshot.At("root-manifest").String().empty() || snapshot.At("root-size-in-bytes").Integer() <= 0 ||
+			    snapshot.Has("manifest-list") || snapshot.Has("manifests")) {
+				Invalid("Expected a V4 snapshot with a Parquet root");
+			}
+		} else {
+			snapshot.At("manifest-list").String();
+		}
 		snapshot.At("timestamp-ms").Integer();
-		if (metadata.At("format-version").Integer() == 3) {
+		if (version >= 3) {
 			auto first = RowID(snapshot.At("first-row-id"));
 			auto added = RowID(snapshot.At("added-rows"));
 			if (first < RowID(metadata.At("next-row-id"))) {
@@ -623,26 +631,29 @@ void Catalog::Apply(Json &metadata, const Json &update, map<string, int64_t> &la
 			metadata.At("snapshot-log").Push(Json::Object({{"snapshot-id", identifier}, {"timestamp-ms", timestamp}}));
 			metadata["current-snapshot-id"] = identifier;
 		}
-	} else if (action == "set-statistics") {
-		auto &file = update.At("statistics");
-		if (!file.IsObject() || !file.Has("snapshot-id") || !file.Has("statistics-path") ||
-		    !file.Has("blob-metadata")) {
-			Invalid("set-statistics requires a statistics file with snapshot-id, statistics-path and blob-metadata");
+	} else if (action == "set-statistics" || action == "set-partition-statistics") {
+		// A table has at most one statistics file per snapshot; a new file replaces it.
+		const bool partition = action == "set-partition-statistics";
+		const char *list = partition ? "partition-statistics" : "statistics";
+		auto &file = update.At(list);
+		const char *content = partition ? "file-size-in-bytes" : "blob-metadata";
+		if (!file.IsObject() || !file.Has("snapshot-id") || !file.Has("statistics-path") || !file.Has(content)) {
+			Invalid(action + " requires a file with snapshot-id, statistics-path and " + content);
 		}
 		auto snapshot_id = file.At("snapshot-id").Integer();
-		if (!metadata.Has("statistics")) {
-			metadata["statistics"] = Json::Array();
+		if (!metadata.Has(list)) {
+			metadata[list] = Json::Array();
 		}
-		// A table has at most one statistics file per snapshot; a new file replaces it.
-		auto &files = metadata.At("statistics").Items();
+		auto &files = metadata.At(list).Items();
 		files.erase(std::remove_if(files.begin(), files.end(),
 		                           [&](const Json &entry) { return entry.At("snapshot-id").Integer() == snapshot_id; }),
 		            files.end());
 		files.push_back(file);
-	} else if (action == "remove-statistics") {
+	} else if (action == "remove-statistics" || action == "remove-partition-statistics") {
+		const char *list = action == "remove-partition-statistics" ? "partition-statistics" : "statistics";
 		auto snapshot_id = update.At("snapshot-id").Integer();
-		if (metadata.Has("statistics")) {
-			auto &files = metadata.At("statistics").Items();
+		if (metadata.Has(list)) {
+			auto &files = metadata.At(list).Items();
 			files.erase(
 			    std::remove_if(files.begin(), files.end(),
 			                   [&](const Json &entry) { return entry.At("snapshot-id").Integer() == snapshot_id; }),

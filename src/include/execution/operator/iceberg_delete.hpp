@@ -16,11 +16,13 @@
 #include "catalog/rest/catalog_entry/schema/iceberg_schema_entry.hpp"
 #include "core/metadata/manifest/iceberg_manifest.hpp"
 #include "execution/operator/iceberg_pending_deletes.hpp"
+#include "execution/operator/copy_on_write/iceberg_copy_on_write_merge_rows.hpp"
 
 namespace duckdb {
 
 class PhysicalTableScan;
 class IcebergMergeDeleteCollector;
+class IcebergInsert;
 struct IcebergMultiFileList;
 
 struct WrittenColumnInfo {
@@ -51,6 +53,8 @@ class IcebergDeleteLocalState : public LocalSinkState {
 public:
 	string current_file_name;
 	vector<idx_t> file_row_numbers;
+	//! In a copy-on-write MERGE: this thread's share of the rows its action takes
+	unique_ptr<IcebergCopyOnWriteMergeRowsLocalState> merge_rows;
 };
 
 struct IcebergDeleteFileInfo {
@@ -82,6 +86,7 @@ struct IcebergDeleteData;
 //! Materialized deletes for one data file.
 struct IcebergDeleteFileWrite {
 	IcebergDeleteFileInfo delete_file;
+	optional_ptr<const string> leaf_location;
 	//! Serialized v3 vector, held until the size-based Puffin write tasks have been scheduled.
 	vector<data_t> deletion_vector;
 	//! The existing deletes of the data file that a written deletion vector supersedes
@@ -90,6 +95,7 @@ struct IcebergDeleteFileWrite {
 
 //! Materialized deletes and the old deletion vectors they supersede.
 struct IcebergDeleteWriteResult {
+	unordered_set<string> updated_leaves;
 	unordered_map<string, IcebergDeleteFileInfo> written_files;
 	IcebergManifestDeletes altered_manifests;
 
@@ -174,6 +180,9 @@ public:
 
 	//! Contribute this action's files to the active MERGE's snapshot.
 	bool merge_action = false;
+	//! In a copy-on-write MERGE: collect the rows' (filename, file_row_number) here instead of writing delete files;
+	//! the rewrite that runs after the MERGE drops them
+	shared_ptr<IcebergCopyOnWriteMergeRows> copy_on_write_merge_rows;
 	//! Immutable participant information assigned by MERGE planning.
 	optional_idx merge_delete_action_index;
 	idx_t merge_delete_action_count = 0;
@@ -220,18 +229,18 @@ public:
 	string GetName() const override;
 	InsertionOrderPreservingMap<string> ParamsToString() const override;
 	//! Schedule the collected deletes after finalization, or contribute to MERGE until its last action completes.
-	//! UPDATE leaves snapshot staging to the downstream insert sink.
+	//! A standalone UPDATE stages its replacement rows when the delete files are ready.
 	void ScheduleDeletes(Pipeline &pipeline, Event &event, IcebergDeleteGlobalState &global_state,
-	                     bool stage_snapshot) const;
+	                     optional_ptr<const IcebergInsert> update = nullptr) const;
 	//! Stage the materialized delete files in this statement's snapshot.
 	void AddDeleteSnapshot(ClientContext &context, IcebergDeleteGlobalState &global_state) const;
 	//! Write a v2 delete file or serialize a v3 vector for subsequent size-based Puffin packing.
 	IcebergDeleteFileWrite MaterializeDeletes(ClientContext &context, const string &filename,
-	                                          const vector<idx_t> &deleted_rows) const;
+	                                          set<idx_t> sorted_deletes) const;
+	//! Walk `plan` for the PhysicalTableScan that emits the row-id virtual columns the delete needs.
+	static optional_ptr<PhysicalTableScan> FindIcebergScan(PhysicalOperator &plan, bool require_marked_target = false);
 
 private:
-	//! Walk `plan` for the PhysicalTableScan that emits the row-id virtual columns the delete needs.
-	static optional_ptr<PhysicalTableScan> FindIcebergScan(PhysicalOperator &plan);
 	IcebergDeleteFileInfo WritePositionalDeleteFile(ClientContext &context, const string &filename,
 	                                                IcebergDeleteFileInfo delete_file,
 	                                                const set<idx_t> &sorted_deletes) const;

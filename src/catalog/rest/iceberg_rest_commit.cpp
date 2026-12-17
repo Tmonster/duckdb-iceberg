@@ -6,6 +6,7 @@
 
 #include "catalog/rest/api/catalog_api.hpp"
 #include "catalog/rest/api/iceberg_type.hpp"
+#include "catalog/rest/iceberg_client_commit_verifier.hpp"
 #include "catalog/rest/iceberg_rest_backend.hpp"
 #include "catalog/rest/iceberg_table_metadata_cache.hpp"
 #include "common/iceberg_constants.hpp"
@@ -77,7 +78,7 @@ void IcebergRestCommit::DropNamespaces() {
 //===--------------------------------------------------------------------===//
 
 void IcebergRestCommit::CommitTables() {
-	switch (plan.TableChangeKind()) {
+	switch (plan.changes.table_change) {
 	case IcebergTableChangeKind::NONE:
 		return;
 	case IcebergTableChangeKind::UPDATE:
@@ -108,17 +109,20 @@ void IcebergRestCommit::CommitTableUpdates() {
 	if (!plan.HasTableUpdates()) {
 		return;
 	}
-	if (plan.CanCommitTablesAtomically()) {
-		IcebergCommitRetryLoop::Run(
-		    context, plan, [&](IcebergStagedCommit &staged) { return plan.StageTables(context, staged); },
-		    [&](IcebergStagedCommit &staged) { return PublishTransaction(staged); });
-	} else {
-		D_ASSERT(backend.supported_urls.count("POST /v1/{prefix}/namespaces/{namespace}/tables/{table}"));
-		IcebergCommitRetryLoop::Run(
-		    context, plan, [&](IcebergStagedCommit &staged) { return plan.StageTable(context, staged); },
-		    [&](IcebergStagedCommit &staged) { return PublishTable(staged); });
+	// Nessie ignores removal of main. Without a new snapshot it would retain the old rows under the new schema.
+	auto nessie = backend.catalog_properties.find("nessie.is-nessie-catalog");
+	if (nessie != backend.catalog_properties.end() && StringUtil::CIEquals(nessie->second, "true") &&
+	    plan.ReplacesTableWithoutNewSnapshot()) {
+		throw NotImplementedException(
+		    "Nessie cannot commit CREATE OR REPLACE TABLE without a new snapshot because it does not support "
+		    "removing the current snapshot. Use CREATE OR REPLACE TABLE AS SELECT (with WHERE false for an "
+		    "empty replacement) or insert into the replacement in the same transaction.");
 	}
-	plan.OnTablesUpdated();
+	const bool multi_table = backend.CanUseMultiTableCommit(plan.changes);
+	IcebergCommitRetryLoop::Run(context, plan, [&](IcebergStagedCommit &staged) {
+		return multi_table ? PublishTransaction(staged) : PublishTable(staged);
+	});
+	plan.OnTablesUpdated(context);
 }
 
 //! The categorized error of a failed commit request, raising the HTTPException CommitResult::Throw raises
@@ -129,30 +133,67 @@ static IcebergCatalogError CommitError(IcebergRestBackend &backend, const Commit
 	} catch (std::exception &ex) {
 		error = ErrorData(ex);
 	}
-	return IcebergCatalogError(IcebergRestBackend::MapHTTPStatus(result.status), std::move(error),
-	                           result.error_ ? result.error_->_error.type : string());
+	auto status = result.IsDefiniteRejection() ? IcebergRestBackend::MapHTTPStatus(result.status)
+	                                           : IcebergCatalogStatus::UNKNOWN_OUTCOME;
+	return IcebergCatalogError(status, std::move(error), result.error_ ? result.error_->_error.type : string());
+}
+
+static rest_api_objects::CommitTableRequest ToCommitTableRequest(IcebergTableChange &&change) {
+	rest_api_objects::CommitTableRequest request;
+	request.identifier = rest_api_objects::TableIdentifier();
+	request.identifier->_namespace.value = std::move(change.id.ns.levels);
+	request.identifier->name = std::move(change.id.name);
+	request.requirements = std::move(change.requirements);
+	request.updates = std::move(change.updates);
+	return request;
+}
+
+//! The verifier of the 'iceberg_verify_client_commit' setting, prepared with the changes of 'staged'
+static unique_ptr<IcebergClientCommitVerifier> PrepareVerifier(ClientContext &context, IcebergRestBackend &backend,
+                                                               const IcebergStagedCommit &staged) {
+	if (!IcebergClientCommitVerifier::IsEnabled(context)) {
+		return nullptr;
+	}
+	auto verifier = make_uniq<IcebergClientCommitVerifier>(context, backend);
+	for (auto &change : staged.changes) {
+		verifier->Prepare(change);
+	}
+	return verifier;
 }
 
 optional<IcebergCatalogError> IcebergRestCommit::PublishTransaction(IcebergStagedCommit &staged) {
+	auto verifier = PrepareVerifier(context, backend, staged);
 	rest_api_objects::CommitTransactionRequest request;
 	for (auto &change : staged.changes) {
-		request.table_changes.push_back(std::move(change));
+		request.table_changes.push_back(ToCommitTableRequest(std::move(change)));
 	}
-	auto result = IRCAPI::CommitMultiTableUpdate(context, backend, RESTObjectToJSONString(request));
+	auto body = RESTObjectToJSONString(request);
+	plan.TableUpdatePublished().reset();
+	auto result = IRCAPI::CommitMultiTableUpdate(context, backend, body);
 	if (result.Success()) {
+		if (verifier) {
+			verifier->Verify(nullptr);
+		}
 		return nullopt;
 	}
 	return CommitError(backend, result);
 }
 
 optional<IcebergCatalogError> IcebergRestCommit::PublishTable(IcebergStagedCommit &staged) {
-	D_ASSERT(staged.changes.size() == 1);
-	auto &table_change = staged.changes[0];
-	D_ASSERT(table_change.identifier);
+	D_ASSERT(backend.supported_urls.count("POST /v1/{prefix}/namespaces/{namespace}/tables/{table}"));
+	if (staged.changes.size() != 1) {
+		throw InternalException("Single-table Iceberg commit requires exactly one staged table");
+	}
+	auto verifier = PrepareVerifier(context, backend, staged);
+	auto table_change = ToCommitTableRequest(std::move(staged.changes[0]));
 	auto &identifier = *table_change.identifier;
-	auto result = IRCAPI::CommitTableUpdate(context, backend, identifier._namespace.value, identifier.name,
-	                                        RESTObjectToJSONString(table_change));
+	auto body = RESTObjectToJSONString(table_change);
+	plan.TableUpdatePublished().reset();
+	auto result = IRCAPI::CommitTableUpdate(context, backend, identifier._namespace.value, identifier.name, body);
 	if (result.Success()) {
+		if (verifier) {
+			verifier->Verify(&result.body);
+		}
 		return nullopt;
 	}
 	return CommitError(backend, result);
@@ -235,7 +276,7 @@ static string CreateViewRequestJSON(const IcebergNewView &view) {
 }
 
 void IcebergRestCommit::CreateViews() {
-	auto views = plan.CreatedViews(context);
+	auto views = plan.CreatedViews();
 	if (views.empty()) {
 		return;
 	}
@@ -285,7 +326,7 @@ static bool IsCreatedVersion(const rest_api_objects::LoadTableResult &current,
 void IcebergRestCommit::DropCreatedTables(IcebergRestBackend &backend, ClientContext &context,
                                           IcebergCommitPlan &plan) {
 	for (auto &table : plan.CreatedTables()) {
-		auto table_name = IcebergLogType::Redact(context, table.table_key);
+		auto table_name = IcebergLogType::Redact(context, table.id.ToString());
 		try {
 			//! The table has been visible to other transactions since it was created, so it is dropped only while
 			//! the catalog still holds the version that the create request returned.

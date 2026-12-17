@@ -19,6 +19,8 @@
 namespace duckdb {
 
 struct IcebergPartitionSpec;
+struct IcebergManifest;
+struct IcebergManifestRef;
 
 using sequence_number_t = int64_t;
 
@@ -35,7 +37,7 @@ public:
 
 struct ManifestPartitions {
 public:
-	void Create(const IcebergTableMetadata &metadata, const IcebergTableSchema &target_schema,
+	void Create(ClientContext &context, const IcebergTableMetadata &metadata, const IcebergTableSchema &target_schema,
 	            const IcebergPartitionSpec &partition_spec, const vector<IcebergManifestEntry> &entries);
 
 public:
@@ -80,7 +82,7 @@ string IcebergManifestContentTypeToString(IcebergManifestContentType type);
 
 struct IcebergManifestMetadata {
 public:
-	IcebergManifestMetadata(int32_t schema_id, int32_t partition_spec_id, int32_t format_version,
+	IcebergManifestMetadata(optional<int32_t> schema_id, int32_t partition_spec_id, int32_t format_version,
 	                        IcebergManifestContentType content)
 	    : schema_id(schema_id), partition_spec_id(partition_spec_id), format_version(format_version), content(content) {
 	}
@@ -89,14 +91,16 @@ public:
 	                                                 IcebergManifestContentType content,
 	                                                 optional<int32_t> partition_spec_id = nullopt);
 	//! The metadata of a manifest file, read from its Avro key-value metadata. 'path' names the manifest in errors.
-	//! 'manifest_list_spec_id' is the partition spec id the manifest list records for the manifest: a v1 manifest
-	//! without 'partition-spec-id' is read with the table's spec whose fields match its own 'partition-spec'.
+	//! A v1 manifest without 'partition-spec-id' uses the table spec matching its own 'partition-spec'.
+	//! The manifest-list descriptor supplies the content type when a v2+ writer omits it from the header.
 	static IcebergManifestMetadata FromAvroMetadata(const InsertionOrderPreservingMap<Value> &metadata,
 	                                                const string &path, const IcebergTableMetadata &table_metadata,
-	                                                int32_t manifest_list_spec_id);
+	                                                const IcebergManifest &descriptor);
+	int32_t GetSchemaIdForWrite() const;
 
 public:
-	const int32_t schema_id;
+	//! Absent when a V1 writer omitted its schema ID and its schema is no longer in the table's history.
+	const optional<int32_t> schema_id;
 	const int32_t partition_spec_id;
 	const int32_t format_version;
 	const IcebergManifestContentType content;
@@ -113,7 +117,7 @@ public:
 	}
 
 	//! Compute manifest attributes from content without taking ownership of its entries or assigning a file path.
-	static IcebergManifest CreateFromEntries(sequence_number_t sequence_number,
+	static IcebergManifest CreateFromEntries(ClientContext &context, sequence_number_t sequence_number,
 	                                         const IcebergTableMetadata &table_metadata,
 	                                         const IcebergManifestMetadata &manifest_metadata,
 	                                         const vector<IcebergManifestEntry> &entries,
@@ -148,10 +152,20 @@ struct IcebergManifestFile : public IcebergManifest {
 	//! ADDED entries become EXISTING and explicit identities are preserved. Previously DELETED entries are
 	//! dropped: a tombstone belongs only to the snapshot that deleted the file (Apache Iceberg semantics).
 	vector<IcebergManifestEntry> PrepareEntriesForRewrite(vector<IcebergManifestEntry> entries) const;
+	static IcebergManifestFile FromRootReference(const string &table_location, const IcebergTableMetadata &metadata,
+	                                             shared_ptr<const IcebergManifestRef> ref,
+	                                             IcebergManifestContentType content);
+	optional<idx_t> DeclaredEntryCount() const;
+	void ValidateHeader(const IcebergManifestMetadata &header) const;
+	void ValidateRootEntryCount(idx_t actual) const;
 
 	string manifest_path;
 	int64_t manifest_length;
 	int64_t added_snapshot_id;
+	//! The Avro manifest's encryption metadata, retained when carrying its reference into a V4 root.
+	Value key_metadata;
+	//! For an Avro child of a Parquet root, the entry count and visibility bitmap belong to this snapshot.
+	shared_ptr<const IcebergManifestRef> root_reference;
 };
 
 struct IcebergManifestListEntry {
@@ -199,7 +213,7 @@ public:
 
 public:
 	//! Adapt materialized entries to the scanner without a file path or manifest-level row-ID inheritance.
-	static IcebergManifestListEntry CreateForScan(sequence_number_t sequence_number,
+	static IcebergManifestListEntry CreateForScan(ClientContext &context, sequence_number_t sequence_number,
 	                                              const IcebergTableMetadata &table_metadata,
 	                                              const IcebergManifestMetadata &manifest_metadata,
 	                                              vector<IcebergManifestEntry> entries);
@@ -223,6 +237,9 @@ public:
 			throw InternalException("In-memory manifest content has no Avro file");
 		}
 		return std::get<IcebergManifestFile>(manifest);
+	}
+	optional_ptr<const IcebergManifestRef> GetRootReference() const {
+		return HasFile() ? GetFile().root_reference.get() : nullptr;
 	}
 	IcebergManifest &GetManifest() {
 		return HasFile() ? std::get<IcebergManifestFile>(manifest) : std::get<IcebergManifest>(manifest);

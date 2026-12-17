@@ -18,6 +18,22 @@ This file applies to the repository root. `duckdb/` is an upstream submodule wit
 
 Keep existing user changes intact. Runtime directories such as `.catalogs/`, `.venv-spark4/`, `build/`, `data/generated/`, `.cache/`, and test temp directories are generated or ignored and should not be committed.
 
+## Branches and pull requests
+
+`v2.0-cyanoptera` is the default branch and the default merge target. It tracks the v2.0.x bug-fix releases. `main` tracks the unreleased v2.1 release.
+
+- Open PRs against `v2.0-cyanoptera` unless told otherwise: bug fixes, test fixes, CI, docs, and anything that should ship in a v2.0.x release. Maintainers carry these changes forward to `main`.
+- Target `main` only for new features or breaking changes that must not ship in v2.0.x, or when the user explicitly asks for it, or when the PR relies on duckdb core functionality that is not available in v2.0-cyanoptera
+- If unsure, target `v2.0-cyanoptera` and say so in the PR description.
+
+Create the working branch from the branch you are targeting. A PR built on `main` but opened against `v2.0-cyanoptera` pulls in unreleased v2.1 commits. Pass the base explicitly, because forks and older clones may still treat `main` as the default. In the commands below, `upstream` is whichever remote points at `duckdb/duckdb-iceberg` (often `origin` in a direct clone):
+
+```shell
+git fetch upstream
+git switch -c my-fix upstream/v2.0-cyanoptera
+gh pr create --repo duckdb/duckdb-iceberg --base v2.0-cyanoptera
+```
+
 ## Sources of truth
 
 Read these before changing build or catalog behavior:
@@ -93,7 +109,9 @@ Supported REST catalog markers are `fixture`, `lakekeeper`, `nessie`, and `polar
 
 The test-only `mock` marker is also supported for SQL tests. `make mock` / `make mock-stop` manage a Python standard-library server without Docker, using the endpoint and skip policy in `test/configs/mock.json` and fresh run directories under `.catalogs/mock/`. CI runs the catalog-agnostic SQL suite excluding `.test_slow`; the mock has no Spark generator or Python integration profile. See `scripts/mock_rest_catalog/README.md`.
 
-`make test_mock_native_reldebug` runs the same supported catalog suite using an in-process C++ HTTP provider, without services or networking. `test/configs/mock_native.json` inherits the Python mock's capabilities and skips. Native targets do not change `.catalogs/.active_catalog`. Run `build/reldebug/test/unittest_iceberg_native` for database-lifetime and publication-failure API tests. See `test/native_catalog/README.md`.
+The `sql` marker selects `test/configs/sql.json`: an Iceberg SQL catalog (`CATALOG_TYPE 'sql'`, alias `'jdbc'`) stored in a DuckDB database file under each test's temporary directory, with DuckDB writing the table metadata files itself (see `src/catalog/metastore/`). It needs no service or network. `make test_sql_catalog_<config>` runs `catalog_specifc/sql/` and the catalog-agnostic suite excluding `.test_slow`; it does not change `.catalogs/.active_catalog`. Only DuckDB database files (`URI 'duckdb:<path>'`) can hold the catalog for now.
+
+`make test_mock_native_reldebug` runs the same supported catalog suite using an in-process C++ HTTP provider, without services or networking. `test/configs/mock_native.json` inherits the Python mock's capabilities and skips. Native targets do not change `.catalogs/.active_catalog`. Run `build/reldebug/test/unittest_iceberg_native` for database-lifetime and publication-failure API tests. See `test/native_catalog/README.md`. `make test_mock_native_verify_commit_<config>` runs the catalog-agnostic suite with `iceberg_verify_client_commit`, which also applies every REST commit client-side and compares the result with the catalog's.
 
 ```shell
 make fixture-data
@@ -109,7 +127,7 @@ Important lifecycle details:
 - A start target stops the catalog recorded in `.catalogs/.active_catalog`, starts the requested service, and updates the marker.
 - Execute `scripts/catalog_test_config.sh` directly to resolve the active config; its shebang selects Bash even from zsh.
 - All four local catalog targets require Docker Compose. Lakekeeper and Gravitino may use `sudo` to add `127.0.0.1 seaweedfs` to `/etc/hosts`.
-- Lakekeeper is cloned at a pinned commit and patched. Polaris uses `release/1.4.x`. Preserve these choices unless the task is an intentional version update.
+- Lakekeeper, Nessie, and Polaris use pinned checkouts under `~/.duckdb-iceberg/catalogs/` (`CATALOG_REPOS_DIR`). Worktrees share checkouts by revision and, for Lakekeeper and Nessie, Compose patch. Preserve the pins and patches unless the task calls for a change.
 - Catalog start and data targets mutate local services and generated data. Do not run them merely to validate documentation or inspect Make behavior.
 
 ## Test configs
