@@ -1,7 +1,9 @@
 #include "catalog/metastore/sql/iceberg_sql_metastore.hpp"
 
 #include "duckdb/common/exception/transaction_exception.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
@@ -10,6 +12,7 @@
 #include "catalog/rest/iceberg_catalog.hpp"
 #include "core/metadata/iceberg_table_metadata.hpp"
 #include "iceberg_attach.hpp"
+#include "iceberg_logging.hpp"
 
 namespace duckdb {
 
@@ -59,7 +62,6 @@ unique_ptr<IcebergCatalogBackend> IcebergSqlMetastore::CreateBackend(IcebergAtta
 	string uri;
 	string catalog_name = input.name;
 	bool init_catalog_tables = true;
-	bool purge_requested = false;
 	bool remove_files_on_delete = true;
 	bool support_nested_namespaces = false;
 	for (auto &entry : input.client_options) {
@@ -78,7 +80,11 @@ unique_ptr<IcebergCatalogBackend> IcebergSqlMetastore::CreateBackend(IcebergAtta
 		} else if (option == "init_catalog_tables") {
 			init_catalog_tables = value.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
 		} else if (option == "purge_requested") {
-			purge_requested = value.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
+			if (value.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>()) {
+				throw NotImplementedException("'purge_requested' is not supported for an Iceberg SQL catalog "
+				                              "(CATALOG_TYPE 'sql') yet: DROP TABLE "
+				                              "removes the table from the catalog but keeps its files");
+			}
 		} else if (option == "remove_files_on_delete") {
 			remove_files_on_delete = value.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
 		} else if (option == "support_nested_namespaces") {
@@ -114,7 +120,7 @@ unique_ptr<IcebergCatalogBackend> IcebergSqlMetastore::CreateBackend(IcebergAtta
 	    input.db.GetDatabase(), input.name, IcebergSqlCatalogUri::Parse(uri), catalog_name, std::move(warehouse),
 	    init_catalog_tables, read_only, support_nested_namespaces);
 	metastore->Initialize(input.context);
-	return make_uniq<IcebergMetastoreBackend>(std::move(metastore), purge_requested, remove_files_on_delete);
+	return make_uniq<IcebergMetastoreBackend>(std::move(metastore), remove_files_on_delete);
 }
 
 //===--------------------------------------------------------------------===//
@@ -209,11 +215,14 @@ void IcebergSqlMetastore::Initialize(ClientContext &context) {
 	}
 	try {
 		InitializeCatalogTables(*connection);
-	} catch (...) {
+	} catch (std::exception &ex) {
 		// Don't leave the database attached (and its file locked) by a failed attach; one that another catalog
 		// attached stays
+		ErrorData error(ex);
+		DUCKDB_LOG(context, IcebergLogType, "Iceberg SQL catalog '%s' could not be initialized in '%s': %s",
+		           catalog_name, uri.path, error.RawMessage());
 		if (attached_here) {
-			connection->Query(StringUtil::Format("DETACH DATABASE IF EXISTS %s", SQLIdentifier(database_name)));
+			DetachDatabase(context, *connection, "its initialization failed");
 		}
 		throw;
 	}
@@ -277,11 +286,24 @@ void IcebergSqlMetastore::OnDetach(ClientContext &context) {
 		}
 		auto other_sql = dynamic_cast<IcebergSqlMetastore *>(&metastore_backend->GetMetastore());
 		if (other_sql && other_sql != this && other_sql->database_name == database_name) {
+			DUCKDB_LOG(context, IcebergLogType,
+			           "Iceberg SQL catalog '%s' keeps database '%s' attached: Iceberg catalog '%s' still uses it",
+			           catalog_name, database_name, database->GetName().GetIdentifierName());
 			return;
 		}
 	}
 	auto connection = Connect();
-	connection->Query(StringUtil::Format("DETACH DATABASE IF EXISTS %s", SQLIdentifier(database_name)));
+	DetachDatabase(context, *connection, "the catalog is detached");
+}
+
+void IcebergSqlMetastore::DetachDatabase(ClientContext &context, Connection &connection, const string &reason) {
+	DUCKDB_LOG(context, IcebergLogType, "Iceberg SQL catalog '%s' detaches database '%s' (%s): %s", catalog_name,
+	           database_name, uri.path, reason);
+	auto result = connection.Query(StringUtil::Format("DETACH DATABASE IF EXISTS %s", SQLIdentifier(database_name)));
+	if (result->HasError()) {
+		DUCKDB_LOG(context, IcebergLogType, "Iceberg SQL catalog '%s' could not detach database '%s': %s", catalog_name,
+		           database_name, result->GetError());
+	}
 }
 
 //===--------------------------------------------------------------------===//
@@ -400,18 +422,6 @@ string IcebergSqlMetastore::DefaultNamespaceLocation(const IcebergNamespace &ns)
 	auto warehouse_root = warehouse;
 	StringUtil::RTrim(warehouse_root, "/");
 	return warehouse_root + "/" + StringUtil::Join(ns.levels, "/");
-}
-
-bool IcebergSqlMetastore::InWarehouse(const string &location) const {
-	auto warehouse_root = warehouse;
-	StringUtil::RTrim(warehouse_root, "/");
-	return !warehouse_root.empty() && StringUtil::StartsWith(location, warehouse_root + "/");
-}
-
-string IcebergSqlMetastore::PurgeLocation(const IcebergTableMetadata &metadata) const {
-	// Only remove files that belong to the catalog's warehouse
-	auto &location = metadata.GetLocation();
-	return InWarehouse(location) ? location : string();
 }
 
 unique_ptr<IcebergMetastoreCommit> IcebergSqlMetastore::BeginCommit(ClientContext &context) {
