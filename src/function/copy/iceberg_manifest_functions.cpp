@@ -263,14 +263,29 @@ OperatorFinalizeResultType WriteManifestListFinal(ExecutionContext &context, Tab
 	// V3: the new manifests get the row ids from the table's next-row-id on
 	IcebergRowIdAllocator row_ids(metadata.next_row_id ? *metadata.next_row_id : 0);
 	vector<string> written_files;
-	IcebergSnapshotWriter writer(client, metadata, metadata.GetCurrentSchemaId(), IcebergSnapshotOperationType::APPEND,
-	                             sequence_number, row_ids, written_files, parent);
+	// appending data files, deleting rows (delete files only) or both
+	bool adds_data = false;
+	bool adds_deletes = false;
+	for (auto &manifest : state.manifests) {
+		if (manifest.content == IcebergManifestContentType::DELETE) {
+			adds_deletes = true;
+		} else {
+			adds_data = true;
+		}
+	}
+	auto operation = !adds_deletes ? IcebergSnapshotOperationType::APPEND
+	                 : adds_data   ? IcebergSnapshotOperationType::OVERWRITE
+	                               : IcebergSnapshotOperationType::DELETE;
+	IcebergSnapshotWriter writer(client, metadata, metadata.GetCurrentSchemaId(), operation, sequence_number, row_ids,
+	                             written_files, parent);
 	for (auto &manifest : existing_manifests) {
 		writer.AddExistingManifest(std::move(manifest));
 	}
 	int64_t added_rows = 0;
 	for (auto &manifest : state.manifests) {
-		added_rows += manifest.added_rows_count;
+		if (manifest.content != IcebergManifestContentType::DELETE) {
+			added_rows += manifest.added_rows_count;
+		}
 		writer.AddWrittenManifest(manifest);
 	}
 	auto written = IcebergWrittenSnapshot::Create(std::move(writer));

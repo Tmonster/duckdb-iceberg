@@ -48,6 +48,11 @@ public:
 	//! Writes `entries` (ADDED data files) as a manifest of the table, in its metadata directory
 	static IcebergWrittenManifest Write(ClientContext &context, const IcebergTableMetadata &metadata,
 	                                    const vector<IcebergManifestEntry> &entries);
+	//! Writes `entries` (ADDED files of `content`) as a manifest of the partition spec `partition_spec_id`: delete
+	//! files go into a manifest of the spec of the data files they delete from
+	static IcebergWrittenManifest Write(ClientContext &context, const IcebergTableMetadata &metadata,
+	                                    const vector<IcebergManifestEntry> &entries, IcebergManifestContentType content,
+	                                    optional<int32_t> partition_spec_id);
 
 	//! The manifest as an entry of a manifest list of the snapshot with this sequence number
 	IcebergManifest ToManifest(sequence_number_t sequence_number) const;

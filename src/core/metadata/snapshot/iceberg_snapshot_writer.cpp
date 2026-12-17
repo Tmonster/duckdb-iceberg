@@ -151,7 +151,13 @@ void IcebergSnapshotWriter::AddWrittenManifest(const IcebergWrittenManifest &wri
 		                              table_metadata.iceberg_version);
 	}
 	auto manifest = written.ToManifest(*snapshot.sequence_number);
-	snapshot.metrics.AddDataFiles(written.added_files_count, written.added_rows_count, written.added_files_size);
+	if (written.content == IcebergManifestContentType::DELETE) {
+		// the summary counts delete files by kind (position deletes, deletion vectors): it needs the entries
+		snapshot.metrics.AddManifestEntries(IcebergManifestContentType::DELETE,
+		                                    written.ReadEntries(context, table_metadata));
+	} else {
+		snapshot.metrics.AddDataFiles(written.added_files_count, written.added_rows_count, written.added_files_size);
+	}
 	IcebergManifestFile file(written.manifest_path, written.manifest_length, snapshot.snapshot_id, std::move(manifest));
 	// V3: without a first row id the manifest gets the next ones, and its data files inherit them in order
 	AddExistingManifest(IcebergManifestListEntry(std::move(file)));

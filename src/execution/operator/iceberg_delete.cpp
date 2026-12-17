@@ -203,7 +203,7 @@ SinkCombineResultType IcebergDelete::Combine(ExecutionContext &context, Operator
 // Finalize
 //===--------------------------------------------------------------------===//
 
-vector<data_t> IcebergDelete::SerializeDeletionVector(const set<idx_t> &sorted_deletes) const {
+vector<data_t> IcebergDelete::SerializeDeletionVector(const set<idx_t> &sorted_deletes) {
 	// Build deletion vector data
 	unordered_map<int32_t, roaring::Roaring> bitmaps;
 
@@ -220,9 +220,11 @@ vector<data_t> IcebergDelete::SerializeDeletionVector(const set<idx_t> &sorted_d
 	return IcebergDeletionVectorData::ToBlob(bitmaps);
 }
 
-IcebergDeleteFileInfo IcebergDelete::WritePositionalDeleteFile(ClientContext &context, const string &filename,
+IcebergDeleteFileInfo IcebergDelete::WritePositionalDeleteFile(ClientContext &context,
+                                                               const IcebergTableMetadata &metadata,
+                                                               const string &filename,
                                                                IcebergDeleteFileInfo delete_file,
-                                                               const set<idx_t> &sorted_deletes) const {
+                                                               const set<idx_t> &sorted_deletes) {
 	auto delete_file_path = delete_file.file_name;
 	auto info = make_uniq<CopyInfo>();
 	info->file_path = delete_file_path;
@@ -239,7 +241,7 @@ IcebergDeleteFileInfo IcebergDelete::WritePositionalDeleteFile(ClientContext &co
 	field_input.push_back(std::move(field_ids));
 	info->options["field_ids"] = std::move(field_input);
 
-	auto codec = table.table_info.GetMetadata().GetDeleteCompressionCodec();
+	auto codec = metadata.GetDeleteCompressionCodec();
 	if (!codec.empty()) {
 		info->options["codec"].emplace_back(codec);
 	}
@@ -317,7 +319,7 @@ IcebergDeleteFileInfo IcebergDelete::WritePositionalDeleteFile(ClientContext &co
 
 namespace {
 
-string DeleteFilePath(FileSystem &fs, const string &filename, const string &format) {
+string DeleteFilePathImpl(FileSystem &fs, const string &filename, const string &format) {
 	// External writers can use forward slashes for Windows paths. Normalize only
 	// the output directory; delete matching must retain the original data-file path.
 	auto normalized_filename = fs.ConvertSeparators(filename);
@@ -345,7 +347,7 @@ idx_t DeleteTargetFileSize(const IcebergTableMetadata &metadata) {
 	return static_cast<idx_t>(size);
 }
 
-IcebergPuffinBlobMetadata DeletionVectorMetadata(const IcebergDeleteFileInfo &file) {
+IcebergPuffinBlobMetadata DeletionVectorMetadataImpl(const IcebergDeleteFileInfo &file) {
 	IcebergPuffinBlobMetadata metadata;
 	metadata.type = "deletion-vector-v1";
 	metadata.fields.push_back(MultiFileReader::DELETE_POS_FIELD_ID);
@@ -395,14 +397,14 @@ public:
 		auto &context = event->GetClientContext();
 		context.InterruptCheck();
 		auto &fs = FileSystem::GetFileSystem(context);
-		IcebergPuffinWriter writer(fs, DeleteFilePath(fs, inputs[0].get().delete_file.data_file_path, "puffin"),
+		IcebergPuffinWriter writer(fs, DeleteFilePathImpl(fs, inputs[0].get().delete_file.data_file_path, "puffin"),
 		                           context);
 		for (auto &entry : inputs) {
 			context.InterruptCheck();
 			auto &input = entry.get();
 			auto &file = input.delete_file;
 			file.file_name = writer.GetPath();
-			file.content_offset = writer.WriteBlob(input.deletion_vector, DeletionVectorMetadata(file));
+			file.content_offset = writer.WriteBlob(input.deletion_vector, DeletionVectorMetadataImpl(file));
 			input.deletion_vector = vector<data_t>();
 		}
 		auto file_size = writer.Finish();
@@ -441,7 +443,7 @@ public:
 		IcebergPuffinFileLayout layout;
 		for (auto &write : writes) {
 			auto next_layout = layout;
-			auto metadata = DeletionVectorMetadata(write.delete_file);
+			auto metadata = DeletionVectorMetadataImpl(write.delete_file);
 			auto size = next_layout.AddBlob(write.deletion_vector.size(), metadata);
 			if (!inputs.empty() && size > target_file_size) {
 				tasks.push_back(
@@ -610,8 +612,9 @@ IcebergDeleteFileWrite IcebergDelete::MaterializeDeletes(ClientContext &context,
 	result.leaf_location = target.leaf_location;
 
 	if (!write_deletion_vector) {
-		delete_file.file_name = DeleteFilePath(FileSystem::GetFileSystem(context), filename, "parquet");
-		result.delete_file = WritePositionalDeleteFile(context, filename, std::move(delete_file), sorted_deletes);
+		delete_file.file_name = DeleteFilePathImpl(FileSystem::GetFileSystem(context), filename, "parquet");
+		result.delete_file = WritePositionalDeleteFile(context, table.table_info.GetMetadata(), filename,
+		                                               std::move(delete_file), sorted_deletes);
 	} else {
 		result.deletion_vector = SerializeDeletionVector(sorted_deletes);
 		delete_file.file_format = "puffin";
@@ -620,6 +623,14 @@ IcebergDeleteFileWrite IcebergDelete::MaterializeDeletes(ClientContext &context,
 		result.delete_file = std::move(delete_file);
 	}
 	return result;
+}
+
+string IcebergDelete::DeleteFilePath(FileSystem &fs, const string &data_file_path, const string &format) {
+	return DeleteFilePathImpl(fs, data_file_path, format);
+}
+
+IcebergPuffinBlobMetadata IcebergDelete::DeletionVectorMetadata(const IcebergDeleteFileInfo &file) {
+	return DeletionVectorMetadataImpl(file);
 }
 
 partitioned_manifest_entry_map_t IcebergDelete::GenerateDeleteManifestEntries(IcebergDeleteGlobalState &global_state) {

@@ -94,6 +94,13 @@ void IcebergManifestWrites::WriteManifestList(ClientContext &context, const Iceb
 
 IcebergWrittenManifest IcebergWrittenManifest::Write(ClientContext &context, const IcebergTableMetadata &metadata,
                                                      const vector<IcebergManifestEntry> &entries) {
+	return Write(context, metadata, entries, IcebergManifestContentType::DATA, optional<int32_t>());
+}
+
+IcebergWrittenManifest IcebergWrittenManifest::Write(ClientContext &context, const IcebergTableMetadata &metadata,
+                                                     const vector<IcebergManifestEntry> &entries,
+                                                     IcebergManifestContentType content,
+                                                     optional<int32_t> partition_spec_id) {
 	if (entries.empty()) {
 		throw InternalException("Cannot write an empty Iceberg manifest");
 	}
@@ -103,7 +110,7 @@ IcebergWrittenManifest IcebergWrittenManifest::Write(ClientContext &context, con
 		throw NotImplementedException("Writing a manifest before its snapshot for a V%d table",
 		                              metadata.iceberg_version);
 	}
-	auto manifest_metadata = IcebergManifestMetadata::FromTableMetadata(metadata, IcebergManifestContentType::DATA);
+	auto manifest_metadata = IcebergManifestMetadata::FromTableMetadata(metadata, content, partition_spec_id);
 	// the sequence number and first row id are assigned by the manifest list entry, the entries inherit them
 	auto manifest =
 	    IcebergManifest::CreateFromEntries(context, 0, metadata, manifest_metadata, entries, optional<int64_t>());
@@ -112,7 +119,7 @@ IcebergWrittenManifest IcebergWrittenManifest::Write(ClientContext &context, con
 	result.manifest_length =
 	    IcebergManifestWrites::WriteManifest(context, metadata, manifest_metadata, entries, result.manifest_path);
 	result.partition_spec_id = manifest.partition_spec_id;
-	result.content = IcebergManifestContentType::DATA;
+	result.content = content;
 	result.added_files_count = NumericCast<int64_t>(entries.size());
 	for (auto &entry : entries) {
 		if (entry.status != IcebergManifestEntryStatusType::ADDED) {
@@ -218,10 +225,11 @@ IcebergWrittenManifest IcebergWrittenManifest::FromChunk(DataChunk &chunk, idx_t
 	result.manifest_length = chunk.GetValue(1, row).GetValue<int64_t>();
 	result.partition_spec_id = chunk.GetValue(2, row).GetValue<int32_t>();
 	auto content = chunk.GetValue(3, row).GetValue<int32_t>();
-	if (content != static_cast<int32_t>(IcebergManifestContentType::DATA)) {
-		throw NotImplementedException("Adding a written manifest with content %d", content);
+	if (content != static_cast<int32_t>(IcebergManifestContentType::DATA) &&
+	    content != static_cast<int32_t>(IcebergManifestContentType::DELETE)) {
+		throw InvalidInputException("A written manifest has content 0 (data) or 1 (deletes), not %d", content);
 	}
-	result.content = IcebergManifestContentType::DATA;
+	result.content = static_cast<IcebergManifestContentType>(content);
 	result.added_files_count = chunk.GetValue(4, row).GetValue<int64_t>();
 	result.added_rows_count = chunk.GetValue(5, row).GetValue<int64_t>();
 	result.added_files_size = chunk.GetValue(6, row).GetValue<int64_t>();

@@ -15,6 +15,7 @@
 #include "catalog/rest/catalog_entry/table/iceberg_table_schema_version.hpp"
 #include "catalog/rest/catalog_entry/schema/iceberg_schema_entry.hpp"
 #include "core/metadata/manifest/iceberg_manifest.hpp"
+#include "core/metadata/puffin/iceberg_puffin_metadata.hpp"
 #include "execution/operator/iceberg_pending_deletes.hpp"
 #include "execution/operator/copy_on_write/iceberg_copy_on_write_merge_rows.hpp"
 
@@ -225,11 +226,17 @@ public:
 	//! Walk `plan` for the PhysicalTableScan that emits the row-id virtual columns the delete needs.
 	static optional_ptr<PhysicalTableScan> FindIcebergScan(PhysicalOperator &plan, bool require_marked_target = false);
 
+	//! The writers of delete files, which iceberg_copy_to_delete_manifest shares
+	//! Writes a V2 position delete file of `filename` (the data file) at delete_file.file_name
+	static IcebergDeleteFileInfo WritePositionalDeleteFile(ClientContext &context, const IcebergTableMetadata &metadata,
+	                                                       const string &filename, IcebergDeleteFileInfo delete_file,
+	                                                       const set<idx_t> &sorted_deletes);
+	static vector<data_t> SerializeDeletionVector(const set<idx_t> &sorted_deletes);
+	//! A new delete file's path, next to the data file it deletes from
+	static string DeleteFilePath(FileSystem &fs, const string &data_file_path, const string &format);
+	static IcebergPuffinBlobMetadata DeletionVectorMetadata(const IcebergDeleteFileInfo &file);
+
 private:
-	IcebergDeleteFileInfo WritePositionalDeleteFile(ClientContext &context, const string &filename,
-	                                                IcebergDeleteFileInfo delete_file,
-	                                                const set<idx_t> &sorted_deletes) const;
-	vector<data_t> SerializeDeletionVector(const set<idx_t> &sorted_deletes) const;
 	//! Writes the Iceberg equality-delete parquet file (one column per equality field, one row of
 	//! constants) and records it in `global_state.write_result`.
 	void WriteEqualityDeleteFile(ClientContext &context, IcebergDeleteGlobalState &global_state) const;
