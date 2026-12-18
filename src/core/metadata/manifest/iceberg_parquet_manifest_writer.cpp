@@ -34,7 +34,7 @@ Column Struct(const string &name, int32_t id, vector<Column> fields) {
 	return column;
 }
 
-//! The Iceberg type promotions, as the types a bound has in a Parquet manifest.
+//! Iceberg type promotions for values copied into a Parquet manifest.
 bool IsTypePromotion(const LogicalType &from, const LogicalType &to) {
 	switch (from.id()) {
 	case LogicalTypeId::INTEGER:
@@ -51,6 +51,32 @@ bool IsTypePromotion(const LogicalType &from, const LogicalType &to) {
 	}
 }
 
+LogicalType PartitionFieldResultType(ClientContext &context, const IcebergTableMetadata &metadata,
+                                     const IcebergTableSchema &schema, uint64_t partition_field_id) {
+	LogicalType result = LogicalType::INVALID;
+	for (auto &spec : metadata.partition_specs) {
+		for (auto &field : spec.second.fields) {
+			if (field.partition_field_id != partition_field_id ||
+			    field.transform.Type() == IcebergTransformType::INVALID ||
+			    field.transform.Type() == IcebergTransformType::VOID_TRANSFORM) {
+				continue;
+			}
+			auto source_type =
+			    IcebergPartitionConstants::GetType(context, field.source_id, schema, metadata.GetSchemas());
+			if (!source_type) {
+				continue;
+			}
+			auto type = field.transform.GetResultType(*source_type);
+			if (result != LogicalType::INVALID && result != type) {
+				// A table upgraded from V1 can reuse a partition field ID for different types.
+				return LogicalType::INVALID;
+			}
+			result = std::move(type);
+		}
+	}
+	return result;
+}
+
 //! Stats-only bounds have either a declared type or the result type of a partition transform.
 LogicalType StatsOnlyBoundType(ClientContext &context, const IcebergTableMetadata &metadata,
                                const IcebergTableSchema &schema, JSONValue definition) {
@@ -63,20 +89,7 @@ LogicalType StatsOnlyBoundType(ClientContext &context, const IcebergTableMetadat
 	auto partition_id = definition.GetMember("partition-field-id");
 	if (kind.IsString() && kind.GetString() == "partition-value" &&
 	    partition_id.GetType() == JSONValueType::UNSIGNED_INTEGER) {
-		for (auto &spec : metadata.partition_specs) {
-			for (auto &field : spec.second.fields) {
-				if (field.partition_field_id != partition_id.GetUnsignedInteger() ||
-				    field.transform.Type() == IcebergTransformType::INVALID ||
-				    field.transform.Type() == IcebergTransformType::VOID_TRANSFORM) {
-					continue;
-				}
-				auto source_type =
-				    IcebergPartitionConstants::GetType(context, field.source_id, schema, metadata.GetSchemas());
-				if (source_type) {
-					return field.transform.GetResultType(*source_type);
-				}
-			}
-		}
+		return PartitionFieldResultType(context, metadata, schema, partition_id.GetUnsignedInteger());
 	}
 	// Preserve copied stats of a registered type this writer does not understand.
 	return LogicalType::INVALID;
@@ -170,6 +183,44 @@ Value TrackingValue(const LogicalType &type, const IcebergTracking &tracking,
 
 } // namespace
 
+IcebergTrackedDataFile TrackAddedDataFile(const string &table_location, const IcebergPartitionSpec &spec,
+                                          const IcebergManifestEntry &entry, const IcebergSnapshot &snapshot) {
+	const auto &file = entry.data_file;
+	if (entry.status != IcebergManifestEntryStatusType::ADDED ||
+	    file.content != IcebergManifestEntryContentType::DATA) {
+		throw InternalException("V4 appends require added data files");
+	}
+	IcebergTrackedDataFile tracked;
+	tracked.location = IcebergUtils::RelativizeLocation(table_location, file.file_path);
+	tracked.file_format = file.file_format;
+	tracked.file_size_in_bytes = file.file_size_in_bytes;
+	tracked.record_count = file.record_count;
+	tracked.sort_order_id = file.sort_order_id;
+	if (spec.IsPartitioned()) {
+		tracked.spec_id = spec.spec_id;
+		tracked.partition = file.partition_info;
+	}
+	tracked.tracking.status = IcebergTrackingStatus::ADDED;
+	tracked.tracking.snapshot_id = snapshot.snapshot_id;
+	tracked.tracking.sequence_number = snapshot.sequence_number;
+	tracked.tracking.file_sequence_number = snapshot.sequence_number;
+	return tracked;
+}
+
+void IcebergRowDelta::AddDeletionVectors(const string &table_location, const vector<IcebergManifestEntry> &entries) {
+	for (const auto &entry : entries) {
+		const auto &file = entry.data_file;
+		if (entry.status != IcebergManifestEntryStatusType::ADDED || !file.IsDeletionVector()) {
+			throw InternalException("V4 row deletes require a deletion vector");
+		}
+		IcebergDeletionVectorRef dv {IcebergUtils::RelativizeLocation(table_location, file.file_path),
+		                             *file.content_offset, *file.content_size_in_bytes, file.record_count, nullopt};
+		if (!deletion_vectors.emplace(IcebergUtils::DeletePathKey(*file.referenced_data_file), std::move(dv)).second) {
+			throw InternalException("Multiple new deletion vectors for '%s'", *file.referenced_data_file);
+		}
+	}
+}
+
 optional<IcebergDeletionVectorRef>
 ParquetManifestWriteContext::TakeDeletionVector(const IcebergTrackedDataFile &file) const {
 	if (delta.deletion_vectors.empty()) {
@@ -232,6 +283,7 @@ ParquetManifestWriteSchema::ParquetManifestWriteSchema(ClientContext &context, c
 	           Field("spec_id", SPEC_ID, LogicalType::INTEGER),
 	           Field("sort_order_id", SORT_ORDER_ID, LogicalType::INTEGER)};
 
+	const auto &table_schema = metadata.GetSchemaFromId(schema_id);
 	const auto &spec = options.legacy_data_spec ? *options.legacy_data_spec : metadata.GetLatestPartitionSpec();
 	auto fields = IcebergDataFile::GetFieldIdToTypeMapping(context, {nullptr, schema_id}, metadata, spec);
 	for (const auto &field : spec.fields) {
@@ -242,7 +294,13 @@ ParquetManifestWriteSchema::ParquetManifestWriteSchema(ClientContext &context, c
 	for (const auto &column : parent) {
 		if (column.GetIdentifierFieldId() == manifest_file::PARTITION) {
 			for (auto &child : column.children) {
-				fields.emplace(child.GetIdentifierFieldId(), child.type);
+				auto id = child.GetIdentifierFieldId();
+				if (fields.count(id)) {
+					continue;
+				}
+				// Copied files can use a field retired from the default partition spec.
+				auto type = PartitionFieldResultType(context, metadata, table_schema, id);
+				fields.emplace(id, IsTypePromotion(child.type, type) ? type : child.type);
 			}
 		}
 	}
@@ -294,7 +352,7 @@ ParquetManifestWriteSchema::ParquetManifestWriteSchema(ClientContext &context, c
 				auto column = parent[i];
 				column.name = Identifier(field.second);
 				if (field.first == CONTENT_STATS) {
-					auto children = ConformContentStats(context, column, metadata, metadata.GetSchemaFromId(schema_id));
+					auto children = ConformContentStats(context, column, metadata, table_schema);
 					if (children.empty()) {
 						// Parquet cannot store a struct without fields.
 						continue;

@@ -8,6 +8,7 @@
 
 #include "common/iceberg_utils.hpp"
 #include "core/metadata/iceberg_table_metadata.hpp"
+#include "core/metadata/manifest/iceberg_avro_manifest_writer.hpp"
 #include "core/metadata/manifest/iceberg_manifest.hpp"
 #include "core/metadata/snapshot/iceberg_snapshot.hpp"
 #include "planning/metadata_io/manifest/iceberg_manifest_reader.hpp"

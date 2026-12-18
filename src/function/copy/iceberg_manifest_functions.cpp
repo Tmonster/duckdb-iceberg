@@ -23,7 +23,7 @@
 #include "core/metadata/manifest/iceberg_manifest_list.hpp"
 #include "core/metadata/manifest/iceberg_written_manifest.hpp"
 #include "core/metadata/snapshot/iceberg_snapshot_writer.hpp"
-#include "execution/operator/iceberg_insert.hpp"
+#include "execution/operator/copy/iceberg_copy_result.hpp"
 #include "function/iceberg_functions.hpp"
 #include "iceberg_options.hpp"
 #include "planning/snapshot/iceberg_snapshot_scan_info.hpp"
@@ -77,7 +77,7 @@ unique_ptr<FunctionData> CopyToManifestBind(ClientContext &context, TableFunctio
 struct CopyToManifestLocalState : public LocalTableFunctionState {
 	explicit CopyToManifestLocalState(ClientContext &context) : files(context) {
 	}
-	IcebergInsertGlobalState files;
+	IcebergCopyResultState files;
 };
 
 unique_ptr<LocalTableFunctionState> CopyToManifestInitLocal(ExecutionContext &context, TableFunctionInitInput &input,
@@ -113,8 +113,7 @@ OperatorResultType CopyToManifestFunction(ExecutionContext &context, TableFuncti
 OperatorFinalizeResultType CopyToManifestFinal(ExecutionContext &context, TableFunctionInput &data, DataChunk &output) {
 	auto &bind_data = data.bind_data->Cast<IcebergManifestFunctionData>();
 	auto &state = data.local_state->Cast<CopyToManifestLocalState>();
-	auto entries = std::move(state.files.written_files);
-	state.files.written_files.clear();
+	auto entries = state.files.TakeEntries();
 	if (entries.empty()) {
 		output.SetChildCardinality(0);
 		return OperatorFinalizeResultType::FINISHED;
@@ -288,7 +287,7 @@ OperatorFinalizeResultType WriteManifestListFinal(ExecutionContext &context, Tab
 		}
 		writer.AddWrittenManifest(manifest);
 	}
-	auto written = IcebergWrittenSnapshot::Create(std::move(writer));
+	auto written = std::move(writer).Finish();
 	auto &snapshot = written.snapshot;
 
 	output.data[0].Append(Value::BIGINT(snapshot.snapshot_id));

@@ -16,7 +16,7 @@
 //                                           the table's sort order, as SQL over the table's columns
 //   file_size_bytes, batch_size, batch_size_bytes
 //                                           file rotation and row group sizes from the table properties
-// It is computed by the same code that plans Iceberg's own INSERTs (IcebergInsert::GetCopyOptions).
+// It is computed by the same code that plans Iceberg's own INSERTs (IcebergCopyOptions::Bind).
 //===----------------------------------------------------------------------===//
 
 #include "duckdb/function/table_function.hpp"
@@ -25,7 +25,7 @@
 
 #include "common/iceberg_utils.hpp"
 #include "core/metadata/iceberg_table_metadata.hpp"
-#include "execution/operator/iceberg_insert.hpp"
+#include "execution/operator/copy/iceberg_copy_options.hpp"
 #include "function/iceberg_functions.hpp"
 #include "iceberg_options.hpp"
 
@@ -71,7 +71,7 @@ unique_ptr<FunctionData> CopyOptionsBind(ClientContext &context, TableFunctionBi
 	}
 	auto &schema = metadata->GetLatestSchema();
 	IcebergCopyInput copy_input(context, *metadata, schema);
-	auto copy_options = IcebergInsert::GetCopyOptions(context, copy_input);
+	auto copy_options = IcebergCopyOptions::Bind(context, copy_input);
 
 	// the expressions are over the child plan of the COPY: the table's columns, in schema order
 	vector<string> input_names;
@@ -101,7 +101,7 @@ unique_ptr<FunctionData> CopyOptionsBind(ClientContext &context, TableFunctionBi
 			// no projection: the column passes the table's column at its position through
 			expression = SQLIdentifier::ToString(input_names[i]);
 		} else {
-			expression = IcebergInsert::ExpressionToSQL(*copy_options.projection_list[i], input_names);
+			expression = IcebergCopyOptions::ExpressionToSQL(*copy_options.projection_list[i], input_names);
 		}
 		bool written = copy_options.write_partition_columns || partition_column_set.count(i) == 0;
 		child_list_t<Value> column;
@@ -118,7 +118,7 @@ unique_ptr<FunctionData> CopyOptionsBind(ClientContext &context, TableFunctionBi
 	vector<Value> order_by;
 	for (auto &order : copy_options.order_columns) {
 		child_list_t<Value> entry;
-		entry.emplace_back("expression", Value(IcebergInsert::ExpressionToSQL(*order.expression, input_names)));
+		entry.emplace_back("expression", Value(IcebergCopyOptions::ExpressionToSQL(*order.expression, input_names)));
 		entry.emplace_back("descending", Value::BOOLEAN(order.type == OrderType::DESCENDING));
 		entry.emplace_back("nulls_first", Value::BOOLEAN(order.null_order == OrderByNullType::NULLS_FIRST));
 		order_by.push_back(Value::STRUCT(std::move(entry)));
