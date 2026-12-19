@@ -23,11 +23,10 @@
 #include "core/metadata/iceberg_table_metadata.hpp"
 #include "core/metadata/manifest/iceberg_manifest_list.hpp"
 #include "core/metadata/manifest/iceberg_written_manifest.hpp"
-#include "core/metadata/puffin/iceberg_puffin_metadata.hpp"
-#include "execution/operator/iceberg_delete.hpp"
+#include "execution/operator/copy/iceberg_delete_writer.hpp"
 #include "function/iceberg_functions.hpp"
 #include "iceberg_options.hpp"
-#include "planning/metadata_io/manifest/iceberg_manifest_reader.hpp"
+#include "core/metadata/manifest/avro/iceberg_avro_manifest_reader.hpp"
 #include "planning/snapshot/iceberg_snapshot_scan_info.hpp"
 
 namespace duckdb {
@@ -109,7 +108,7 @@ unordered_map<string, IcebergPartition> FindDeleteTargets(ClientContext &context
 			// V2 position delete files add up: the existing ones don't matter
 			continue;
 		}
-		auto loaded = manifest_file::ManifestReader::ReadManifest(file, metadata, snapshot_info, context);
+		auto loaded = manifest_file::ReadManifest(file, metadata, snapshot_info, context);
 		for (auto &entry : loaded.GetManifestEntries()) {
 			if (entry.status == IcebergManifestEntryStatusType::DELETED) {
 				continue;
@@ -149,48 +148,29 @@ OperatorFinalizeResultType DeleteManifestFinal(ExecutionContext &context, TableF
 	}
 	auto &client = context.client;
 	auto &metadata = *bind_data.metadata;
-	auto &fs = FileSystem::GetFileSystem(client);
 	auto targets = FindDeleteTargets(client, metadata, state.deletes);
 
+	// the delete files: V2 a position delete file per data file, V3 a deletion vector per data file, all in one
+	// Puffin file next to the first data file
 	IcebergDeleteWriteResult result;
-	if (metadata.iceberg_version < 3) {
-		// V2: a position delete file per data file
-		for (auto &entry : state.deletes) {
-			IcebergDeleteFileInfo delete_file;
-			delete_file.data_file_path = entry.first;
-			delete_file.partition_info = targets[entry.first];
-			delete_file.file_name = IcebergDelete::DeleteFilePath(fs, entry.first, "parquet");
-			result.written_files.emplace(entry.first,
-			                             IcebergDelete::WritePositionalDeleteFile(client, metadata, entry.first,
-			                                                                      std::move(delete_file), entry.second));
+	vector<IcebergDeleteFileWrite> writes;
+	for (auto &entry : state.deletes) {
+		writes.push_back(IcebergDeleteWriter::MaterializeForPartition(client, metadata, targets[entry.first],
+		                                                              entry.first, entry.second));
+	}
+	if (metadata.iceberg_version >= 3) {
+		vector<reference<IcebergDeleteFileWrite>> vectors;
+		for (auto &write : writes) {
+			vectors.push_back(write);
 		}
-	} else {
-		// V3: a deletion vector per data file, all in one Puffin file next to the first data file
-		IcebergPuffinWriter writer(fs, IcebergDelete::DeleteFilePath(fs, state.deletes.begin()->first, "puffin"),
-		                           client);
-		vector<string> written;
-		for (auto &entry : state.deletes) {
-			auto vector_blob = IcebergDelete::SerializeDeletionVector(entry.second);
-			IcebergDeleteFileInfo delete_file;
-			delete_file.data_file_path = entry.first;
-			delete_file.partition_info = targets[entry.first];
-			delete_file.file_format = "puffin";
-			delete_file.delete_count = entry.second.size();
-			delete_file.content_size_in_bytes = vector_blob.size();
-			delete_file.file_name = writer.GetPath();
-			delete_file.content_offset =
-			    writer.WriteBlob(vector_blob, IcebergDelete::DeletionVectorMetadata(delete_file));
-			result.written_files.emplace(entry.first, std::move(delete_file));
-			written.push_back(entry.first);
-		}
-		auto file_size = writer.Finish();
-		for (auto &path : written) {
-			result.written_files[path].file_size_bytes = file_size;
-		}
+		IcebergDeleteWriter::WriteDeletionVectors(client, vectors);
+	}
+	for (auto &write : writes) {
+		result.Add(std::move(write));
 	}
 
 	// a manifest per partition spec of the data files
-	auto entries_by_spec = result.GenerateManifestEntries();
+	auto &entries_by_spec = result.entries;
 	idx_t row = 0;
 	for (auto &spec_entries : entries_by_spec) {
 		auto manifest = IcebergWrittenManifest::Write(client, metadata, spec_entries.second,

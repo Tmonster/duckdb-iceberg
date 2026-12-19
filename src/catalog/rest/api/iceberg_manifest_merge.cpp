@@ -5,12 +5,12 @@
 #include "duckdb/common/map.hpp"
 #include "duckdb/logging/logger.hpp"
 
-#include "catalog/rest/api/iceberg_table_update.hpp"
+#include "catalog/transaction/iceberg_commit_state.hpp"
 #include "catalog/rest/catalog_entry/table/iceberg_table.hpp"
 #include "catalog/rest/api/catalog_utils.hpp"
 #include "core/metadata/iceberg_table_metadata.hpp"
 #include "core/metadata/snapshot/iceberg_snapshot_writer.hpp"
-#include "planning/metadata_io/manifest/iceberg_manifest_reader.hpp"
+#include "core/metadata/manifest/avro/iceberg_avro_manifest_reader.hpp"
 
 #include <algorithm>
 #include <string>
@@ -173,9 +173,8 @@ bool IcebergManifestMerge::ShouldMergeBin(const vector<idx_t> &bin, idx_t min_co
 IcebergManifestListEntry IcebergManifestMerge::ScanManifestEntries(const IcebergManifestListEntry &list_entry,
                                                                    IcebergCommitState &commit_state,
                                                                    int32_t schema_id) {
-	auto result = manifest_file::ManifestReader::ReadManifest(list_entry.GetFile(), commit_state.GetTableMetadata(),
-	                                                          {commit_state.GetLatestSnapshot(), schema_id},
-	                                                          commit_state.context);
+	auto result = manifest_file::ReadManifest(list_entry.GetFile(), commit_state.GetTableMetadata(),
+	                                          {commit_state.GetLatestSnapshot(), schema_id}, commit_state.context);
 	result.GetManifest().SetCountsFromEntries(result.GetManifestEntries());
 	return result;
 }

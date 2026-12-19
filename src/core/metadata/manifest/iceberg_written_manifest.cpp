@@ -11,7 +11,7 @@
 #include "core/metadata/manifest/iceberg_avro_manifest_writer.hpp"
 #include "core/metadata/manifest/iceberg_manifest.hpp"
 #include "core/metadata/snapshot/iceberg_snapshot.hpp"
-#include "planning/metadata_io/manifest/iceberg_manifest_reader.hpp"
+#include "core/metadata/manifest/avro/iceberg_avro_manifest_reader.hpp"
 #include "planning/snapshot/iceberg_snapshot_scan_info.hpp"
 
 namespace duckdb {
@@ -194,7 +194,7 @@ vector<IcebergManifestEntry> IcebergWrittenManifest::ReadEntries(ClientContext &
 		snapshot_info.snapshot = &placeholder;
 	}
 	snapshot_info.schema_id = metadata.GetCurrentSchemaId();
-	auto loaded = manifest_file::ManifestReader::ReadManifest(file, metadata, snapshot_info, context);
+	auto loaded = manifest_file::ReadManifest(file, metadata, snapshot_info, context);
 	return loaded.TakeManifestEntries();
 }
 
