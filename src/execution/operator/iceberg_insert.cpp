@@ -160,7 +160,7 @@ SinkFinalizeType IcebergInsert::Finalize(Pipeline &pipeline, Event &event, Clien
 		// Stage an INSERT statement or a MERGE insert action; the latter may join an overwrite snapshot.
 		// A replacement CTAS publishes an append even for zero rows; later empty INSERTs remain no-ops.
 		if (!written_files.empty() ||
-		    (ctas_copy_op && table_info.transaction_data && table_info.transaction_data->replaces_table)) {
+		    (ctas_copy_op && table_info.transaction_data && table_info.transaction_data->ReplacesTable())) {
 			// An INSERT's manifest was written by iceberg_copy_to_manifest, as for other catalogs: the commit then
 			// only adds it to the manifest list (iceberg_write_manifest_list)
 			optional<IcebergWrittenManifest> written_manifest;
@@ -182,7 +182,9 @@ SinkFinalizeType IcebergInsert::Finalize(Pipeline &pipeline, Event &event, Clien
 				    auto &transaction_data = tbl.GetOrCreateTransactionData(iceberg_transaction);
 				    IcebergManifestDeletes empty_deletes;
 				    transaction_data.AddSnapshot(context, IcebergSnapshotOperationType::APPEND,
-				                                 std::move(written_files), std::move(empty_deletes), merge_action,
+				                                 std::move(written_files), std::move(empty_deletes),
+				                                 merge_action ? IcebergSnapshotSource::MERGE
+				                                              : IcebergSnapshotSource::INSERT,
 				                                 std::move(written_manifest));
 			    },
 			    MAX_ICEBERG_APPEND_VERSION);
