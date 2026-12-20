@@ -20,6 +20,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "duckdb/function/table_function.hpp"
+#include "catalog/iceberg_catalog_lookup.hpp"
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/planner/bound_result_modifier.hpp"
 
@@ -64,7 +65,7 @@ unique_ptr<FunctionData> CopyOptionsBind(ClientContext &context, TableFunctionBi
 		throw BinderException("iceberg_get_copy_options needs a table or the path of its metadata.json");
 	}
 	auto table = input.inputs[0].GetValue<string>();
-	auto metadata = IcebergUtils::ResolveTableMetadata(context, table, IcebergOptions()).metadata;
+	auto metadata = IcebergCatalogLookup::ResolveTableMetadata(context, table, IcebergOptions()).metadata;
 	if (metadata->iceberg_version < 2 || metadata->iceberg_version > 3) {
 		throw NotImplementedException("iceberg_get_copy_options supports Iceberg V2 and V3 tables, not V%d",
 		                              metadata->iceberg_version);

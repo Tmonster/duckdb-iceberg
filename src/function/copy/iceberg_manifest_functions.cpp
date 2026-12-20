@@ -14,6 +14,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "duckdb/common/json_document.hpp"
+#include "storage/metadata/avro/iceberg_manifest_list_reader.hpp"
+#include "catalog/iceberg_catalog_lookup.hpp"
 #include "duckdb/execution/operator/projection/physical_tableinout_function.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/function/table_function.hpp"
@@ -21,12 +23,12 @@
 #include "common/iceberg_utils.hpp"
 #include "core/metadata/iceberg_table_metadata.hpp"
 #include "core/metadata/manifest/iceberg_manifest_list.hpp"
-#include "core/metadata/manifest/iceberg_written_manifest.hpp"
-#include "core/metadata/snapshot/iceberg_snapshot_writer.hpp"
+#include "storage/metadata/iceberg_written_manifest.hpp"
+#include "storage/metadata/iceberg_snapshot_writer.hpp"
 #include "execution/operator/copy/iceberg_copy_result.hpp"
 #include "function/iceberg_functions.hpp"
 #include "iceberg_options.hpp"
-#include "planning/snapshot/iceberg_snapshot_scan_info.hpp"
+#include "storage/metadata/iceberg_snapshot_selection.hpp"
 #include "rest_catalog/objects/list.hpp"
 
 namespace duckdb {
@@ -39,7 +41,7 @@ shared_ptr<const IcebergTableMetadata> LoadMetadata(ClientContext &context, Tabl
 		throw BinderException("%s(TABLE, metadata) needs the path of the table's metadata.json", function_name);
 	}
 	metadata_path = input.inputs[1].GetValue<string>();
-	auto metadata = IcebergUtils::ResolveTableMetadata(context, metadata_path, IcebergOptions()).metadata;
+	auto metadata = IcebergCatalogLookup::ResolveTableMetadata(context, metadata_path, IcebergOptions()).metadata;
 	if (metadata->iceberg_version < 2 || metadata->iceberg_version > 3) {
 		// V1 manifest entries name their snapshot, so they can't be written before it; V4 snapshots have a root
 		// manifest instead of a manifest list
@@ -256,7 +258,7 @@ OperatorFinalizeResultType WriteManifestListFinal(ExecutionContext &context, Tab
 		IcebergSnapshotScanInfo snapshot_info;
 		snapshot_info.snapshot = parent;
 		snapshot_info.schema_id = metadata.GetCurrentSchemaId();
-		IcebergManifestList::LoadManifestFiles(snapshot_info, metadata, client, existing_manifests);
+		manifest_list::LoadManifestFiles(snapshot_info, metadata, client, existing_manifests);
 	}
 	auto sequence_number = IcebergSnapshot::NextSequenceNumber(metadata.last_sequence_number);
 	// V3: the new manifests get the row ids from the table's next-row-id on

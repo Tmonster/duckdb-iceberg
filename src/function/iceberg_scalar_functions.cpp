@@ -12,7 +12,7 @@
 #include "common/iceberg_math.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
 #include "common/iceberg_decimal.hpp"
-#include "core/expression/iceberg_hash.hpp"
+#include "common/iceberg_hash.hpp"
 
 #include "duckdb.hpp"
 #include "duckdb/common/vector_operations/binary_executor.hpp"

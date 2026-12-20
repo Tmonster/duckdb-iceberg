@@ -17,17 +17,19 @@
 //===----------------------------------------------------------------------===//
 
 #include "duckdb/common/file_system.hpp"
+#include "storage/metadata/avro/iceberg_manifest_list_reader.hpp"
+#include "catalog/iceberg_catalog_lookup.hpp"
 #include "duckdb/function/table_function.hpp"
 
 #include "common/iceberg_utils.hpp"
 #include "core/metadata/iceberg_table_metadata.hpp"
 #include "core/metadata/manifest/iceberg_manifest_list.hpp"
-#include "core/metadata/manifest/iceberg_written_manifest.hpp"
+#include "storage/metadata/iceberg_written_manifest.hpp"
 #include "execution/operator/copy/iceberg_delete_writer.hpp"
 #include "function/iceberg_functions.hpp"
 #include "iceberg_options.hpp"
-#include "core/metadata/manifest/avro/iceberg_avro_manifest_reader.hpp"
-#include "planning/snapshot/iceberg_snapshot_scan_info.hpp"
+#include "storage/metadata/avro/iceberg_avro_manifest_reader.hpp"
+#include "storage/metadata/iceberg_snapshot_selection.hpp"
 
 namespace duckdb {
 
@@ -51,7 +53,7 @@ unique_ptr<FunctionData> DeleteManifestBind(ClientContext &context, TableFunctio
 	}
 	auto result = make_uniq<DeleteManifestBindData>();
 	result->metadata_path = input.inputs[1].GetValue<string>();
-	result->metadata = IcebergUtils::ResolveTableMetadata(context, result->metadata_path, IcebergOptions()).metadata;
+	result->metadata = IcebergCatalogLookup::ResolveTableMetadata(context, result->metadata_path, IcebergOptions()).metadata;
 	auto version = result->metadata->iceberg_version;
 	if (version < 2 || version > 3) {
 		throw NotImplementedException("iceberg_copy_to_delete_manifest supports Iceberg V2 and V3 tables, not V%d",
@@ -100,7 +102,7 @@ unordered_map<string, IcebergPartition> FindDeleteTargets(ClientContext &context
 	snapshot_info.snapshot = snapshot;
 	snapshot_info.schema_id = metadata.GetCurrentSchemaId();
 	vector<IcebergManifestListEntry> manifests;
-	IcebergManifestList::LoadManifestFiles(snapshot_info, metadata, context, manifests);
+	manifest_list::LoadManifestFiles(snapshot_info, metadata, context, manifests);
 	for (auto &manifest : manifests) {
 		auto &file = manifest.GetFile();
 		bool is_delete_manifest = file.content == IcebergManifestContentType::DELETE;
