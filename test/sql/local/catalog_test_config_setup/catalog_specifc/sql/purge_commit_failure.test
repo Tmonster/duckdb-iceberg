@@ -1,0 +1,141 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_specifc/sql/purge_commit_failure.test
+# description: With PURGE_REQUESTED a dropped table's files are only removed once the drop is committed
+# group: [sql]
+
+require-env CATALOG_TEST_CONFIG_SETUP sql
+
+include test/sql/init_requires
+
+statement ok
+ATTACH '{TEST_DIR}/purge_fail_wh' AS cat (TYPE ICEBERG, CATALOG_TYPE 'sql',
+	URI 'duckdb:{TEST_DIR}/purge_fail_catalog.duckdb', PURGE_REQUESTED true);
+
+statement ok
+CREATE SCHEMA cat.ns;
+
+statement ok
+CREATE TABLE cat.ns.t AS SELECT 1 AS i;
+
+# A concurrent rename makes the drop fail: the renamed table keeps all its files, byte for byte
+statement ok
+CREATE TABLE files_before AS SELECT filename AS file, md5(content) AS hash
+FROM read_blob('{TEST_DIR}/purge_fail_wh/ns/t/**');
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+DROP TABLE cat.ns.t;
+
+statement ok con2
+ALTER TABLE cat.ns.t RENAME TO moved;
+
+statement error con1
+COMMIT;
+----
+does not exist
+
+query II
+SELECT
+	(SELECT count(*) FROM files_before b
+		LEFT JOIN read_blob('{TEST_DIR}/purge_fail_wh/ns/t/**') f ON f.filename = b.file
+		WHERE f.filename IS NULL OR md5(f.content) <> b.hash),
+	(SELECT count(*) FROM glob('{TEST_DIR}/purge_fail_wh/ns/t/**') WHERE file NOT IN (SELECT file FROM files_before));
+----
+0	0
+
+query I
+SELECT sum(i) FROM cat.ns.moved;
+----
+1
+
+statement ok
+ALTER TABLE cat.ns.moved RENAME TO t;
+
+# The drop is published in the same database transaction as the drop of its namespace, which a concurrently created
+# table makes fail: the whole commit is rolled back, and no file is removed
+statement ok
+CREATE SCHEMA cat.gone;
+
+statement ok
+CREATE TABLE cat.gone.t AS SELECT 1 AS i;
+
+statement ok
+CREATE TABLE gone_before AS SELECT filename AS file, md5(content) AS hash
+FROM read_blob('{TEST_DIR}/purge_fail_wh/gone/t/**');
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+DROP TABLE cat.gone.t;
+
+statement ok con1
+DROP SCHEMA cat.gone;
+
+statement ok con2
+CREATE TABLE cat.gone.late AS SELECT 2 AS i;
+
+statement error con1
+COMMIT;
+----
+not empty
+
+query II
+SELECT
+	(SELECT count(*) FROM gone_before b
+		LEFT JOIN read_blob('{TEST_DIR}/purge_fail_wh/gone/t/**') f ON f.filename = b.file
+		WHERE f.filename IS NULL OR md5(f.content) <> b.hash),
+	(SELECT count(*) FROM glob('{TEST_DIR}/purge_fail_wh/gone/t/**') WHERE file NOT IN (SELECT file FROM gone_before));
+----
+0	0
+
+query II
+SELECT (SELECT sum(i) FROM cat.gone.t), (SELECT sum(i) FROM cat.gone.late);
+----
+1	2
+
+# The drop's outcome is unknown (the response is lost and the catalog can't be read back): no file is removed, although
+# the database did commit the drop
+statement ok
+SET iceberg_test_metastore_commit_fault = 'unreachable';
+
+statement error
+DROP TABLE cat.ns.t;
+----
+commit state unknown
+
+statement ok
+RESET iceberg_test_metastore_commit_fault;
+
+query I
+SELECT count(*) FROM __iceberg_sql_cat.iceberg_tables WHERE table_namespace = 'ns' AND table_name = 't';
+----
+0
+
+query II
+SELECT
+	(SELECT count(*) FROM files_before b
+		LEFT JOIN read_blob('{TEST_DIR}/purge_fail_wh/ns/t/**') f ON f.filename = b.file
+		WHERE f.filename IS NULL OR md5(f.content) <> b.hash),
+	(SELECT count(*) FROM glob('{TEST_DIR}/purge_fail_wh/ns/t/**') WHERE file NOT IN (SELECT file FROM files_before));
+----
+0	0
+
+# The response is lost, but the catalog shows the drop was applied: the files are purged
+statement ok
+CREATE TABLE cat.ns.lost AS SELECT 1 AS i;
+
+statement ok
+SET iceberg_test_metastore_commit_fault = 'lose_response';
+
+statement ok
+DROP TABLE cat.ns.lost;
+
+statement ok
+RESET iceberg_test_metastore_commit_fault;
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/purge_fail_wh/ns/lost/**');
+----
+0
