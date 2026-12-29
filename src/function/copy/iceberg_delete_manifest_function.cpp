@@ -12,7 +12,8 @@
 //     UNION ALL
 //     iceberg_copy_to_delete_manifest(TABLE(file_path, pos), metadata.json)
 //
-// The rows of one data file must come in one call: a V3 data file has at most one deletion vector. Not yet: deleting
+// It runs on one thread, so that all rows of a data file come to one call: a V3 data file has at most one deletion
+// vector. Not yet: deleting
 // from a V3 data file that already has a deletion vector (the new vector would replace it in its manifest).
 //===----------------------------------------------------------------------===//
 
@@ -62,6 +63,18 @@ unique_ptr<FunctionData> DeleteManifestBind(ClientContext &context, TableFunctio
 	return_types = IcebergWrittenManifest::Types();
 	names = IcebergWrittenManifest::Names();
 	return std::move(result);
+}
+
+//! All rows of a data file must reach the same call: a V3 data file has at most one deletion vector, and two threads
+//! each writing one for the same file make the snapshot unreadable. The pipeline runs this function on one thread
+struct DeleteManifestGlobalState : public GlobalTableFunctionState {
+	idx_t MaxThreads() const override {
+		return 1;
+	}
+};
+
+unique_ptr<GlobalTableFunctionState> DeleteManifestInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
+	return make_uniq<DeleteManifestGlobalState>();
 }
 
 struct DeleteManifestLocalState : public LocalTableFunctionState {
@@ -192,7 +205,7 @@ TableFunctionSet IcebergFunctions::GetIcebergCopyToDeleteManifestFunction() {
 	                       FunctionSignature()
 	                           .AddPositionalOnly("input", LogicalType::TABLE)
 	                           .AddPositionalOnly("metadata", LogicalType::VARCHAR),
-	                       nullptr, DeleteManifestBind, nullptr, DeleteManifestInitLocal);
+	                       nullptr, DeleteManifestBind, DeleteManifestInitGlobal, DeleteManifestInitLocal);
 	function.in_out_function = DeleteManifestFunction;
 	function.in_out_function_final = DeleteManifestFinal;
 	TableFunctionSet set("iceberg_copy_to_delete_manifest");

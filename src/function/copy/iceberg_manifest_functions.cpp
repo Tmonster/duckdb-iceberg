@@ -132,6 +132,44 @@ OperatorFinalizeResultType CopyToManifestFinal(ExecutionContext &context, TableF
 //===--------------------------------------------------------------------===//
 // iceberg_write_manifest_list
 //===--------------------------------------------------------------------===//
+//! The manifests were written against `base`; the snapshot is built on `current`, a newer version of the table when a
+//! commit is retried. That is only safe on the same table, with the format, schema and partition spec the manifests
+//! were written with
+void VerifyRebase(const IcebergTableMetadata &base, const string &base_path, const IcebergTableMetadata &current,
+                  const string &current_path) {
+	auto refuse = [&](const string &reason) {
+		throw TransactionException("iceberg_write_manifest_list: the manifests written against '%s' can't be added to "
+		                           "'%s': %s",
+		                           base_path, current_path, reason);
+	};
+	if (base.table_uuid != current.table_uuid) {
+		refuse(StringUtil::Format("it is another table (uuid %s, the manifests were written for %s): the table was "
+		                          "replaced",
+		                          current.table_uuid, base.table_uuid));
+	}
+	if (base.iceberg_version != current.iceberg_version) {
+		refuse(StringUtil::Format("the table's format version changed from %d to %d", base.iceberg_version,
+		                          current.iceberg_version));
+	}
+	if (base.GetCurrentSchemaId() != current.GetCurrentSchemaId()) {
+		refuse(StringUtil::Format("the table's schema changed (schema %d, the manifests were written with %d)",
+		                          current.GetCurrentSchemaId(), base.GetCurrentSchemaId()));
+	}
+	if (base.default_spec_id != current.default_spec_id) {
+		refuse(StringUtil::Format("the table's partition spec changed (spec %d, the manifests were written with %d)",
+		                          current.default_spec_id, base.default_spec_id));
+	}
+	auto &base_specs = base.GetPartitionSpecs();
+	auto &current_specs = current.GetPartitionSpecs();
+	auto base_spec = base_specs.find(base.default_spec_id);
+	auto current_spec = current_specs.find(current.default_spec_id);
+	if (base_spec == base_specs.end() || current_spec == current_specs.end() ||
+	    !base_spec->second.Equals(current_spec->second, true)) {
+		refuse(StringUtil::Format("the table's partition spec %d is not the one the manifests were written with",
+		                          current.default_spec_id));
+	}
+}
+
 unique_ptr<FunctionData> WriteManifestListBind(ClientContext &context, TableFunctionBindInput &input,
                                                vector<LogicalType> &return_types, vector<Identifier> &names) {
 	if (input.input_table_types != IcebergWrittenManifest::Types()) {
@@ -139,6 +177,19 @@ unique_ptr<FunctionData> WriteManifestListBind(ClientContext &context, TableFunc
 	}
 	auto result = make_uniq<IcebergManifestFunctionData>();
 	result->metadata = LoadMetadata(context, input, "iceberg_write_manifest_list", result->metadata_path);
+	for (auto &entry : input.named_parameters) {
+		if (entry.first != "written_against") {
+			throw InternalException("iceberg_write_manifest_list: unhandled named parameter '%s'",
+			                        entry.first.GetIdentifierName());
+		}
+		if (entry.second.IsNull()) {
+			throw BinderException("iceberg_write_manifest_list: 'written_against' cannot be NULL");
+		}
+		// a retry: the manifests were written against an older version of the table
+		auto base_path = entry.second.GetValue<string>();
+		auto base = IcebergCatalogLookup::ResolveTableMetadata(context, base_path, IcebergOptions()).metadata;
+		VerifyRebase(*base, base_path, *result->metadata, result->metadata_path);
+	}
 	names = {Identifier("snapshot_id"), Identifier("sequence_number"), Identifier("manifest_list"),
 	         Identifier("added_rows"), Identifier("commit_request")};
 	return_types = {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR, LogicalType::BIGINT,
@@ -347,6 +398,10 @@ TableFunctionSet IcebergFunctions::GetIcebergWriteManifestListFunction() {
 	                           .AddPositionalOnly("input", LogicalType::TABLE)
 	                           .AddPositionalOnly("metadata", LogicalType::VARCHAR),
 	                       nullptr, WriteManifestListBind, WriteManifestListInitGlobal, WriteManifestListInitLocal);
+	// the metadata.json the manifests were written against, when the snapshot is built on a newer version (a retry)
+	function.GetSignature().WithTypedKwargs("options", [&](TypedKwargs &options) {
+		options.Add("written_against", LogicalType::VARCHAR);
+	});
 	function.in_out_function = WriteManifestListFunction;
 	function.in_out_function_final = WriteManifestListFinal;
 	TableFunctionSet set("iceberg_write_manifest_list");

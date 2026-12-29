@@ -1,0 +1,129 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_specifc/sql/catalog_write_functions_safety.test
+# description: safety of the catalog write functions: deletes of one data file from parallel input give one deletion
+#              vector, and a retry only rebases manifests onto the same, compatible table
+# group: [sql]
+
+require-env CATALOG_TEST_CONFIG_SETUP sql
+
+include test/sql/init_requires
+
+statement ok
+SET threads = 4;
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.safety_v3;
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.safety_append;
+
+# one V3 data file of 600000 rows, read by several threads
+statement ok
+CREATE TABLE my_datalake.default.safety_v3 (id INTEGER) WITH ('format-version' = 3);
+
+statement ok
+INSERT INTO my_datalake.default.safety_v3 SELECT range::INTEGER FROM range(600000);
+
+query I
+SELECT count(DISTINCT filename) FROM my_datalake.default.safety_v3;
+----
+1
+
+statement ok
+SET VARIABLE base = (SELECT metadata_location FROM __iceberg_sql_my_datalake.iceberg_tables
+                     WHERE table_name = 'safety_v3');
+
+# the deleted positions come from a parallel scan (a temp table of several row groups, read by several threads):
+# one deletion vector for the data file all the same
+statement ok
+CREATE TEMP TABLE positions AS
+SELECT filename AS file_path, file_row_number AS pos FROM iceberg_scan(getvariable('base')) WHERE id % 2 = 0;
+
+statement ok
+CREATE TEMP TABLE delete_manifests AS
+SELECT * FROM iceberg_copy_to_delete_manifest((SELECT * FROM positions), getvariable('base'));
+
+query II
+SELECT count(*), sum(added_files_count) FROM delete_manifests;
+----
+1	1
+
+statement ok
+SET VARIABLE request = (SELECT commit_request FROM iceberg_write_manifest_list((SELECT * FROM delete_manifests),
+                                                                               getvariable('base')));
+
+statement ok
+SET VARIABLE prepared = (SELECT p FROM iceberg_prepare_metadata(getvariable('base'), getvariable('request')) p);
+
+# the resulting snapshot is readable, with every other row deleted
+query II
+SELECT count(*), min(id % 2) FROM iceberg_scan(getvariable('prepared').metadata_location);
+----
+300000	1
+
+# retries: an append staged against one version of the table
+statement ok
+CREATE TABLE my_datalake.default.safety_append (id INTEGER, name VARCHAR);
+
+statement ok
+SET VARIABLE append_base = (SELECT metadata_location FROM __iceberg_sql_my_datalake.iceberg_tables
+                            WHERE table_name = 'safety_append');
+
+statement ok
+CREATE TEMP TABLE staged_append AS
+WITH copied AS (
+    COPY (SELECT range::INTEGER AS id, 'staged' AS name FROM range(10))
+    TO '__TEST_DIR__/safety_append.parquet'
+    (FORMAT parquet, FIELD_IDS {'id': 1, 'name': 2}, RETURN_STATS)
+)
+SELECT * FROM iceberg_copy_to_manifest((SELECT * FROM copied), getvariable('append_base'));
+
+# a concurrent commit adds a snapshot: the append rebases onto it
+statement ok
+INSERT INTO my_datalake.default.safety_append VALUES (100, 'concurrent');
+
+statement ok
+SET VARIABLE newer = (SELECT metadata_location FROM __iceberg_sql_my_datalake.iceberg_tables
+                      WHERE table_name = 'safety_append');
+
+query I
+SELECT added_rows FROM iceberg_write_manifest_list((SELECT * FROM staged_append), getvariable('newer'),
+                                                   written_against := getvariable('append_base'));
+----
+10
+
+# a schema change in between: the manifests can't be rebased
+statement ok
+ALTER TABLE my_datalake.default.safety_append ADD COLUMN extra INTEGER;
+
+statement ok
+SET VARIABLE altered = (SELECT metadata_location FROM __iceberg_sql_my_datalake.iceberg_tables
+                        WHERE table_name = 'safety_append');
+
+statement error
+SELECT * FROM iceberg_write_manifest_list((SELECT * FROM staged_append), getvariable('altered'),
+                                          written_against := getvariable('append_base'));
+----
+the table's schema changed
+
+# the table was dropped and created again under the same name: another table, the manifests can't be added to it
+statement ok
+DROP TABLE my_datalake.default.safety_append;
+
+statement ok
+CREATE TABLE my_datalake.default.safety_append (id INTEGER, name VARCHAR);
+
+statement ok
+SET VARIABLE replaced = (SELECT metadata_location FROM __iceberg_sql_my_datalake.iceberg_tables
+                         WHERE table_name = 'safety_append');
+
+statement error
+SELECT * FROM iceberg_write_manifest_list((SELECT * FROM staged_append), getvariable('replaced'),
+                                          written_against := getvariable('append_base'));
+----
+the table was replaced
+
+statement ok
+DROP TABLE my_datalake.default.safety_v3;
+
+statement ok
+DROP TABLE my_datalake.default.safety_append;
