@@ -512,7 +512,7 @@ IcebergTable &IcebergTransaction::DeleteTable(ClientContext &context, IcebergTab
 		state = GetOrCreateTransactionTableState(context, table);
 	}
 	auto &deleted_table = state->GetOrCreateTransactionInfo(context);
-	deleted_table.GetMetadata().RequireWritableVersion();
+	deleted_table.GetMetadata().RequireWritableVersion(catalog.GetBackend().Capabilities().max_drop_table_version);
 	state->SetStatus(IcebergTableStatus::DROPPED);
 	transaction_update.emplace<IcebergTransactionDeleteUpdate>(*this, deleted_table);
 	return state->GetInfo();
