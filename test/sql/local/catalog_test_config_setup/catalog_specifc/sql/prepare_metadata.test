@@ -1,0 +1,101 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_specifc/sql/prepare_metadata.test
+# description: iceberg_prepare_metadata prepares a pointer-swap publication: it applies a commit request to a pinned
+#              base metadata.json and writes the next one, without publishing. The SQL catalog stands in for a
+#              pointer-swap catalog such as Glue: its pointer is swapped with a conditional UPDATE.
+# group: [sql]
+
+require-env CATALOG_TEST_CONFIG_SETUP sql
+
+include test/sql/init_requires
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.prepare_t;
+
+statement ok
+DROP TABLE IF EXISTS my_datalake.default.prepare_other;
+
+statement ok
+CREATE TABLE my_datalake.default.prepare_t (id INTEGER, name VARCHAR);
+
+statement ok
+INSERT INTO my_datalake.default.prepare_t VALUES (1, 'existing');
+
+# the pinned base: the table's current metadata.json, from the catalog's pointer
+statement ok
+SET VARIABLE base = (SELECT metadata_location FROM __iceberg_sql_my_datalake.iceberg_tables
+                     WHERE table_name = 'prepare_t');
+
+# stage a snapshot: a COPY CTE feeds iceberg_copy_to_manifest (a COPY CTE must be at the top level of a statement)
+statement ok
+CREATE TEMP TABLE staged AS
+WITH copied AS (
+    COPY (SELECT range::INTEGER + 100 AS id, 'new' AS name FROM range(5))
+    TO '__TEST_DIR__/prepare_new_rows.parquet'
+    (FORMAT parquet, FIELD_IDS {'id': 1, 'name': 2}, RETURN_STATS)
+)
+SELECT * FROM iceberg_copy_to_manifest((SELECT * FROM copied), getvariable('base'));
+
+statement ok
+SET VARIABLE request = (SELECT commit_request FROM iceberg_write_manifest_list((SELECT * FROM staged),
+                                                                               getvariable('base')));
+
+# prepare: the next metadata file, with the new snapshot
+statement ok
+SET VARIABLE prepared = (SELECT p FROM iceberg_prepare_metadata(getvariable('base'), getvariable('request')) p);
+
+query IIIII
+SELECT getvariable('prepared').base_metadata_location = getvariable('base'),
+       getvariable('prepared').metadata_location <> getvariable('base'),
+       getvariable('prepared').snapshot_id IS NOT NULL,
+       getvariable('prepared').created_files = [getvariable('prepared').metadata_location],
+       length(getvariable('prepared').table_uuid) = 36
+----
+true	true	true	true	true
+
+# the prepared metadata is readable, with the staged rows
+query II
+SELECT count(*), sum(id) FROM iceberg_scan(getvariable('prepared').metadata_location);
+----
+6	511
+
+# preparation alone leaves the registered table unchanged
+query I
+SELECT count(*) FROM my_datalake.default.prepare_t;
+----
+1
+
+# the catalog publishes: a conditional swap of its pointer, from the base to the prepared file
+statement ok
+UPDATE __iceberg_sql_my_datalake.iceberg_tables
+SET metadata_location = getvariable('prepared').metadata_location, previous_metadata_location = getvariable('base')
+WHERE table_name = 'prepare_t' AND metadata_location = getvariable('base');
+
+query II
+SELECT count(*), sum(id) FROM my_datalake.default.prepare_t;
+----
+6	511
+
+# a request whose requirements no longer hold is rejected before anything is written: the table moved on
+statement error
+SELECT * FROM iceberg_prepare_metadata(getvariable('prepared').metadata_location, getvariable('request'));
+----
+requirement failed: assert-ref-snapshot-id
+
+# a request for another table is rejected: its table uuid doesn't match
+statement ok
+CREATE TABLE my_datalake.default.prepare_other (id INTEGER, name VARCHAR);
+
+statement ok
+SET VARIABLE other_base = (SELECT metadata_location FROM __iceberg_sql_my_datalake.iceberg_tables
+                           WHERE table_name = 'prepare_other');
+
+statement error
+SELECT * FROM iceberg_prepare_metadata(getvariable('other_base'), getvariable('request'));
+----
+assert-table-uuid
+
+statement ok
+DROP TABLE my_datalake.default.prepare_t;
+
+statement ok
+DROP TABLE my_datalake.default.prepare_other;
