@@ -82,6 +82,9 @@ and (V3) the first row ids unset, and inherit them from the manifest list entry.
   It then writes one delete manifest per partition spec.
 - **Partitions:** it reads each data file's partition from the table's manifests, since a delete file must carry its
   data file's partition.
+- **Threads:** it runs on **one thread**, whatever its input. All positions of a data file must reach the same call,
+  because a V3 data file can have only one deletion vector. Parallel input once produced several vectors for one file
+  and an unreadable snapshot. `catalog_write_functions_safety.test` covers this.
 - **Not yet:** a V3 data file that **already has a deletion vector** is refused, because the new vector would have to
   replace the old one in its manifest.
 
@@ -89,6 +92,10 @@ and (V3) the first row ids unset, and inherit them from the manifest list entry.
 
 - **Input:** manifest rows, data and delete manifests together.
 - **Output:** `snapshot_id, sequence_number, manifest_list, added_rows, commit_request`.
+- **`written_against := '<metadata.json>'`** (optional): the version the manifests were written against, when the
+  snapshot is built on a newer one (a retry). The function refuses a replaced table (another UUID), and a changed
+  format version, current schema or default partition spec. Without the parameter, the `commit_request` asserts the
+  UUID of whatever table the metadata belongs to. A catalog that rebases must pass it.
 
 It keeps the current snapshot's manifests, adds the new ones and writes the manifest list:
 - **Operation:** APPEND, DELETE or OVERWRITE, depending on whether there are data manifests, delete manifests or both.
@@ -171,7 +178,7 @@ FROM iceberg_write_manifest_list((SELECT * FROM pending_manifests), '<pinned met
 | outcome | example | what the catalog does |
 |---|---|---|
 | confirmed success | 2xx | done |
-| confirmed rejection | 4xx | 409 and only appends: reload the table and repeat step 2. The manifests stay, only the manifest list is written again. 409 with deletes or updates: fail the transaction, because its deletes point at data files of the old version. Anything else: fail |
+| confirmed rejection | 4xx | 409 and only appends: reload the table and repeat step 2 with `written_against :=` the original version. The manifests stay, only the manifest list is written again, and a replaced or incompatible table fails the transaction. 409 with deletes or updates: fail the transaction, because its deletes point at data files of the old version. Anything else: fail |
 | unknown | 5xx, timeout, lost response | fail **without** removing anything and without sending the commit again: the commit may have been applied |
 
 Result: one snapshot per transaction, invisible to other connections until COMMIT, and nothing published on ROLLBACK.
@@ -197,8 +204,9 @@ Three details worth knowing:
   entries it wrote for the query (`KeepEntries`). The transaction needs those entries for reads of its own writes and
   for later deletes. Without this, the INSERT would read back the manifest it just wrote, which
   `test_merge_append_no_manifest_reads` forbids.
-- **The functions run single-threaded.** A COPY's statistics come from a single thread, so the functions run once.
-  `iceberg_write_manifest_list` refuses to write a second snapshot if that ever changes.
+- **Threads.** `iceberg_copy_to_manifest` may run on several threads, and then writes one manifest per thread, which
+  is fine. `iceberg_write_manifest_list` and `iceberg_copy_to_delete_manifest` limit their pipeline to one thread
+  (`MaxThreads() == 1`), because each must see all of its input.
 - **V4 is unchanged.** Its tables keep the old path.
 
 ## Testing
@@ -210,21 +218,27 @@ Tests of the functions in this repo:
 | `catalog_agnostic/functions/iceberg_get_copy_options.test` | the copy options of plain, partitioned and transformed tables |
 | `catalog_agnostic/functions/iceberg_manifest_functions_sql.test` | plain SQL: COPY CTE → `iceberg_copy_to_manifest` → `iceberg_write_manifest_list`. Covers several data files, a partitioned table, empty input, and that staging publishes no snapshot |
 | `catalog_specifc/sql/prepare_metadata.test` | `iceberg_prepare_metadata`: the new metadata is readable, the table is unchanged until the pointer swap, the publication goes through the SQL catalog's pointer, and stale or foreign requests are rejected |
+| `catalog_specifc/sql/catalog_write_functions_safety.test` | one deletion vector for a 600,000-row V3 data file whose positions are read by several threads; `written_against` allows a rebase onto a newer version and refuses one onto a schema change or a replaced table |
 
-`iceberg_copy_to_delete_manifest` is tested through the Gravitino extension's `dml.test`. That test also covers a
-DELETE spanning several chunks of stored rows, a DELETE that isn't rebased onto a concurrent commit, and a commit of
-unknown outcome that keeps its files. The results of the suites are in the latest status report, not here, so they
+The Gravitino extension's `dml.test` also tests `iceberg_copy_to_delete_manifest`, and covers:
+- a DELETE spanning several chunks of stored rows;
+- a DELETE that isn't rebased onto a concurrent commit;
+- a commit of unknown outcome that keeps its files;
+- rejection of reads, DELETE and UPDATE after a write in the same transaction;
+- rejection of UPDATE on V3 tables. The results of the suites are in the latest status report, not here, so they
 don't go stale.
 
 ## Limitations
 
 - **V1 and V4:** neither works with the functions.
 - **V3 DELETE:** refused for data files that already have a deletion vector.
-- **V3 UPDATE through the functions:** the updated rows get new `_row_id`s instead of keeping theirs.
+- **V3 UPDATE through the functions:** the updated rows would get new `_row_id`s, so the Gravitino POC refuses it.
 - **Sort orders:** reported by `iceberg_get_copy_options`, but the Gravitino POC refuses sorted tables.
-- **Retries:** a transaction with deletes or updates isn't rebased onto a concurrent commit: it fails. Rebasing it
-  needs a check that the data files it deletes from are unchanged.
-- **Reading a transaction's own writes:** not supported through the functions yet (design below).
+- **Retries:** an append is rebased only onto the same table with the same format version, schema and partition spec
+  (`written_against`). A transaction with deletes or updates isn't rebased: it fails. Rebasing it needs a check that
+  the data files it deletes from are unchanged.
+- **Reading a transaction's own writes:** not supported through the functions yet (design below). The Gravitino POC
+  rejects a scan, DELETE or UPDATE of a table the transaction already wrote.
 - **Contracts:** the row schemas aren't versioned yet. Rows of `COPY ... RETURN_STATS` are interpreted using DuckDB's
   current result layout, which is not a stable API.
 - **Core gaps found on the way:**
@@ -262,8 +276,8 @@ knows the committed snapshot:
 - a DELETE after an INSERT misses rows, and `iceberg_copy_to_delete_manifest` would reject the new data files as "not
   a data file of the table's current snapshot".
 
-The Gravitino POC doesn't detect this yet. Until this design lands, the catalog should reject a scan or DML of a
-table the transaction has already written.
+Until this design lands, the catalog must reject a scan or DML of a table the transaction has already written. The
+Gravitino POC does: its table entry checks the transaction when it binds the scan.
 
 **How Iceberg's own catalog does it.** Its scan reads the transaction's changes through a narrow interface on
 `IcebergTransactionData`, which the manifest store consumes (`planning/scan_plan/iceberg_manifest_store.cpp`):
@@ -286,17 +300,31 @@ table the transaction has already written.
    The scan then needs no other change. The catalog passes the rows when it binds the table's scan
    (`GetScanFunction`).
 3. **`iceberg_copy_to_delete_manifest(TABLE, metadata, pending := ...)`** resolves its targets in the base snapshot
-   **and** in the pending data manifests. On V3 it also merges a pending deletion vector for the same data file. The
-   new vector then *replaces* the pending one, so the output rows get a `replaces` column naming the superseded
-   pending manifest, and the catalog drops it from its list. Replacing a *committed* vector remains the open item
-   below.
+   **and** in the pending data manifests. On V3 it also merges a pending deletion vector for the same data file: the
+   new vector includes its positions and replaces it.
+
+   **Replacement works per deletion vector, not per manifest.** A delete manifest holds the entries of *all* data files
+   of its partition spec. Suppose statement 1 deletes from files A and B, writing manifest M, and statement 2 extends
+   A's vector. Dropping M would also drop B's deletes. So the function **rewrites every pending delete manifest that
+   holds a superseded vector**: the new manifest keeps all its other entries unchanged and leaves out only the
+   superseded vectors. Its output rows are:
+   - the new delete manifests, with the new vectors and the carried-forward entries;
+   - for each rewritten manifest, a `replaces` value naming the pending manifest it supersedes.
+
+   The catalog swaps each replaced manifest for its replacement. The invariant: every data file keeps **exactly one
+   live vector** across the transaction's pending manifests, and no other entry is lost. Tests must cover a statement
+   that extends one file's vector while another file in the same manifest keeps its own.
+
+   Replacing a *committed* vector remains the open item below. It needs the same per-entry rewrite of a committed
+   manifest, plus a check on retry that the manifest is still current.
 4. **`iceberg_write_manifest_list` is unchanged.** It takes the final list of rows at COMMIT.
 5. **Retries are unchanged.** Appends may be rebased; transactions with deletes are not.
 
 What changes in the contract:
 - a statement ordinal on the manifest rows;
 - a `pending` parameter on two functions;
-- a `replaces` column on delete manifest rows.
+- a `replaces` column on delete manifest rows, naming a superseded pending manifest whose other entries the
+  replacement carries forward.
 
 Rough cost: medium. Most of it is implementing the pending-state interface from rows, plus tests for INSERT followed
 by SELECT, DELETE and UPDATE in one transaction.
@@ -308,8 +336,8 @@ breaks V3 row lineage: an updated row must keep its `_row_id`. Iceberg's own UPD
 COPY (`IcebergCopyVirtualColumns::WRITE_ROW_ID`).
 
 To fix it, a catalog's UPDATE must project `_row_id` from the scan, and `iceberg_get_copy_options` must describe the
-written row-id column for UPDATE. Until then, the catalog should refuse UPDATE on V3 tables. The Gravitino POC
-doesn't refuse it yet.
+written row-id column for UPDATE. Until then, the catalog must refuse UPDATE on V3 tables. The Gravitino POC does: it
+recognizes a V3 table by the `_row_id` virtual column of its `iceberg_scan`.
 
 ## Questions for discussion
 

@@ -18,12 +18,25 @@ Guardrails:
 | guardrail | status |
 |---|---|
 | Unknown publication | **Done** in the Gravitino POC. A 5xx, timeout or lost response is reported as an unknown outcome: the commit is never sent again and its files are kept. Only a 4xx is a rejection |
-| Conflict retries | **Done** in the Gravitino POC. A 409 is rebased only for append-only transactions. A transaction with deletes or updates fails |
-| Read-your-writes | **Designed, not built**: `docs/catalog_write_functions.md`, "Design: reading a transaction's own writes". The target is what Iceberg's own catalog supports on `main` |
-| V3 UPDATE row ids | **Noted for later**: `docs/catalog_write_functions.md`, "Note: UPDATE on V3 tables". The POC doesn't refuse it yet |
+| Conflict retries | **Done.** A 409 is rebased only for append-only transactions, and only onto the same, compatible table: `iceberg_write_manifest_list(..., written_against := <original version>)` refuses a replaced table and a changed format version, schema or partition spec. The Gravitino POC passes it on retries. A transaction with deletes or updates fails |
+| Read-your-writes | **Designed, not built**: `docs/catalog_write_functions.md`, "Design: reading a transaction's own writes". The target is what Iceberg's own catalog supports on `main`. Until then, the Gravitino POC rejects a scan, DELETE or UPDATE of a table the transaction already wrote |
+| V3 UPDATE row ids | **Noted for later**: `docs/catalog_write_functions.md`, "Note: UPDATE on V3 tables". Until then, the Gravitino POC refuses UPDATE on V3 tables |
 | Rollback cleanup | **Decided: left to maintenance** (orphan file removal). The transaction doesn't track data and delete files. A rollback removes only the manifests, and not after an unknown outcome |
 | Public contracts | `iceberg_prepare_metadata` documents version 1 of its result. The other row schemas aren't versioned yet |
 | Atomicity | Documented as per table. The POC allows one Iceberg table per transaction |
+
+Review (2026-12-29) and the fixes for it:
+- **Parallel V3 deletes produced an unreadable snapshot** (high). `iceberg_copy_to_delete_manifest` ran as parallel as
+  its input, so one data file could get several deletion vectors. It now limits its pipeline to one thread.
+  `catalog_write_functions_safety.test` reproduces the case (positions of a 600,000-row file read by several threads):
+  it failed before the fix with 3 vectors for one file.
+- **Append retries accepted a replaced table** (high). The rebuilt commit request asserted the refreshed table's UUID.
+  `iceberg_write_manifest_list` now takes `written_against` and checks identity and compatibility. The same test covers
+  a compatible rebase, a schema change and a dropped-and-recreated table.
+- **The proposed `replaces` contract could drop unrelated deletes** (medium). The design now replaces per deletion
+  vector: rewritten pending manifests carry their other entries forward.
+- **The acknowledged gaps weren't enforced.** The Gravitino POC now rejects reads, DELETE and UPDATE after a write in
+  the same transaction, and UPDATE of V3 tables.
 
 Findings while implementing:
 - **A COPY CTE must be at the top level.** A WITH clause containing a COPY must be the top level of its statement (a
