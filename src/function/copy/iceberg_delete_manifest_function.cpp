@@ -12,8 +12,9 @@
 //     UNION ALL
 //     iceberg_copy_to_delete_manifest(TABLE(file_path, pos), metadata.json)
 //
-// It runs on one thread, so that all rows of a data file come to one call: a V3 data file has at most one deletion
-// vector. Not yet: deleting
+// All rows of a data file must come to one call: a V3 data file has at most one deletion vector. The function runs on
+// one thread, and refuses an input that reaches it in several parts (a UNION ALL): materialize such input first.
+// Not yet: deleting
 // from a V3 data file that already has a deletion vector (the new vector would replace it in its manifest).
 //===----------------------------------------------------------------------===//
 
@@ -71,6 +72,10 @@ struct DeleteManifestGlobalState : public GlobalTableFunctionState {
 	idx_t MaxThreads() const override {
 		return 1;
 	}
+	//! One thread per pipeline is not one call: an input of several pipelines (a UNION ALL) finalizes once per
+	//! pipeline. Only one part may carry rows, or two parts could each write a vector for the same data file
+	mutex lock;
+	bool finalized_rows = false;
 };
 
 unique_ptr<GlobalTableFunctionState> DeleteManifestInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
@@ -160,6 +165,18 @@ OperatorFinalizeResultType DeleteManifestFinal(ExecutionContext &context, TableF
 	if (state.deletes.empty()) {
 		output.SetChildCardinality(0);
 		return OperatorFinalizeResultType::FINISHED;
+	}
+	{
+		auto &global_state = data.global_state->Cast<DeleteManifestGlobalState>();
+		lock_guard<mutex> guard(global_state.lock);
+		if (global_state.finalized_rows) {
+			throw InvalidInputException(
+			    "iceberg_copy_to_delete_manifest: its input reached it in several parts (e.g. the branches of a UNION "
+			    "ALL), whose deletes of one data file would get separate deletion vectors. Materialize the input first, "
+			    "e.g. WITH deleted AS MATERIALIZED (...) SELECT * FROM iceberg_copy_to_delete_manifest((SELECT * FROM "
+			    "deleted), ...)");
+		}
+		global_state.finalized_rows = true;
 	}
 	auto &client = context.client;
 	auto &metadata = *bind_data.metadata;

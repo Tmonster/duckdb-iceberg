@@ -38,6 +38,18 @@ Review (2026-12-29) and the fixes for it:
 - **The acknowledged gaps weren't enforced.** The Gravitino POC now rejects reads, DELETE and UPDATE after a write in
   the same transaction, and UPDATE of V3 tables.
 
+Second review (2026-12-30) and the fix for it:
+- **One thread per pipeline isn't one call** (high for deletes, medium for manifest lists). The branches of a UNION ALL
+  are separate pipelines, each finalized on its own. `iceberg_copy_to_delete_manifest` could still give one data file
+  two deletion vectors, and `iceberg_write_manifest_list` failed with an internal error. DuckDB has no hook that runs
+  once after all pipelines of an input. So both functions now refuse an input that reaches them in several parts, with
+  an error that says to materialize it first. The query fails before any snapshot of a partial input can be published.
+- **The documented contract:** combine inputs with `AS MATERIALIZED`, a temp table, or a bound collection.
+  `catalog_write_functions_safety.test` covers both functions with a direct UNION ALL (refused) and a materialized one:
+  one deletion vector and 300,000 remaining rows, or one snapshot readable with both appended rows.
+- **The Gravitino POC needed no change.** Its commit queries each read one bound collection (`pending_deletes`,
+  `pending_manifests`), which is one part.
+
 Findings while implementing:
 - **A COPY CTE must be at the top level.** A WITH clause containing a COPY must be the top level of its statement (a
   SELECT, or `CREATE TABLE ... AS`). It can't be nested in a subquery or in `SET VARIABLE`.

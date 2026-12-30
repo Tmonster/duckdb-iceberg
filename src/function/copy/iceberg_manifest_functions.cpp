@@ -294,8 +294,12 @@ OperatorFinalizeResultType WriteManifestListFinal(ExecutionContext &context, Tab
 	{
 		lock_guard<mutex> guard(global_state.lock);
 		if (global_state.written) {
-			throw InternalException("iceberg_write_manifest_list must write a single snapshot: its input has to come "
-			                        "from a single thread");
+			// one thread per pipeline is not one call: an input of several pipelines (a UNION ALL) finalizes once
+			// per pipeline, and each part would be a snapshot of its own
+			throw InvalidInputException(
+			    "iceberg_write_manifest_list: its input reached it in several parts (e.g. the branches of a UNION ALL), "
+			    "which would be separate snapshots. Materialize the input first, e.g. WITH manifests AS MATERIALIZED "
+			    "(...) SELECT * FROM iceberg_write_manifest_list((SELECT * FROM manifests), ...)");
 		}
 		global_state.written = true;
 	}

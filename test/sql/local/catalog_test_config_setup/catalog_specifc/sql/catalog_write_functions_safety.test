@@ -60,6 +60,86 @@ SELECT count(*), min(id % 2) FROM iceberg_scan(getvariable('prepared').metadata_
 ----
 300000	1
 
+# an input in several parts (the branches of a UNION ALL) is refused: each part would finalize on its own, giving the
+# data file two deletion vectors
+statement error
+SELECT * FROM iceberg_copy_to_delete_manifest(
+    (SELECT * FROM positions WHERE pos < 300000 UNION ALL SELECT * FROM positions WHERE pos >= 300000),
+    getvariable('base'));
+----
+its input reached it in several parts
+
+# materialized first, the same input is one part: one deletion vector, and a readable snapshot
+statement ok
+CREATE TEMP TABLE union_delete_manifests AS
+WITH deleted AS MATERIALIZED (
+    SELECT * FROM positions WHERE pos < 300000 UNION ALL SELECT * FROM positions WHERE pos >= 300000
+)
+SELECT * FROM iceberg_copy_to_delete_manifest((SELECT * FROM deleted), getvariable('base'));
+
+query II
+SELECT count(*), sum(added_files_count) FROM union_delete_manifests;
+----
+1	1
+
+statement ok
+SET VARIABLE union_request = (SELECT commit_request FROM iceberg_write_manifest_list(
+    (SELECT * FROM union_delete_manifests), getvariable('base')));
+
+statement ok
+SET VARIABLE union_prepared = (SELECT p FROM iceberg_prepare_metadata(getvariable('base'),
+                                                                      getvariable('union_request')) p);
+
+query II
+SELECT count(*), min(id % 2) FROM iceberg_scan(getvariable('union_prepared').metadata_location);
+----
+300000	1
+
+# two appends staged separately: their manifest rows as a UNION ALL are refused (each part would be a snapshot)
+statement ok
+CREATE TEMP TABLE first_append AS
+WITH copied AS (
+    COPY (SELECT 600000::INTEGER AS id) TO '__TEST_DIR__/safety_append_a.parquet'
+    (FORMAT parquet, FIELD_IDS {'id': 1}, RETURN_STATS)
+)
+SELECT * FROM iceberg_copy_to_manifest((SELECT * FROM copied), getvariable('base'));
+
+statement ok
+CREATE TEMP TABLE second_append AS
+WITH copied AS (
+    COPY (SELECT 600001::INTEGER AS id) TO '__TEST_DIR__/safety_append_b.parquet'
+    (FORMAT parquet, FIELD_IDS {'id': 1}, RETURN_STATS)
+)
+SELECT * FROM iceberg_copy_to_manifest((SELECT * FROM copied), getvariable('base'));
+
+statement error
+SELECT * FROM iceberg_write_manifest_list(
+    (SELECT * FROM first_append UNION ALL SELECT * FROM second_append), getvariable('base'));
+----
+its input reached it in several parts
+
+# materialized first: one snapshot with both appends, readable after preparation
+query I
+WITH manifests AS MATERIALIZED (SELECT * FROM first_append UNION ALL SELECT * FROM second_append)
+SELECT added_rows FROM iceberg_write_manifest_list((SELECT * FROM manifests), getvariable('base'));
+----
+2
+
+statement ok
+SET VARIABLE appends_request = (
+    WITH manifests AS MATERIALIZED (SELECT * FROM first_append UNION ALL SELECT * FROM second_append)
+    SELECT commit_request FROM iceberg_write_manifest_list((SELECT * FROM manifests), getvariable('base')));
+
+statement ok
+SET VARIABLE appends_prepared = (SELECT p FROM iceberg_prepare_metadata(getvariable('base'),
+                                                                        getvariable('appends_request')) p);
+
+query II
+SELECT count(*), count(*) FILTER (WHERE id >= 600000)
+FROM iceberg_scan(getvariable('appends_prepared').metadata_location);
+----
+600002	2
+
 # retries: an append staged against one version of the table
 statement ok
 CREATE TABLE my_datalake.default.safety_append (id INTEGER, name VARCHAR);

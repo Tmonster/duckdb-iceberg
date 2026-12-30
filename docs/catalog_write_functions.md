@@ -85,8 +85,8 @@ can't**: V1 entries must name their snapshot. V4 has no manifest list and isn't 
 - **What it does:** writes V2 position delete files or V3 deletion vectors with Iceberg's own `IcebergDeleteWriter`.
   It reads each data file's partition from the table's manifests, since a delete file carries its data file's
   partition, and writes one delete manifest per partition spec.
-- **Threads: one.** It limits its pipeline to one thread, whatever its input. All positions of a data file must reach
-  the same call, because a V3 data file can have only one deletion vector.
+- **One input part.** All positions of a data file must reach the same call, because a V3 data file can have only
+  one deletion vector. See "Input contract" below.
 - **Not yet:** a V3 data file that **already has a deletion vector** is refused, because the new vector would have to
   replace the old one in its manifest.
 
@@ -94,7 +94,7 @@ can't**: V1 entries must name their snapshot. V4 has no manifest list and isn't 
 
 - **Input:** manifest rows, data and delete manifests together.
 - **Output:** `snapshot_id, sequence_number, manifest_list, added_rows, commit_request`.
-- **Threads: one**, so it sees all manifests of the snapshot.
+- **One input part**, so it sees all manifests of the snapshot. See "Input contract" below.
 
 It keeps the current snapshot's manifests, adds the new ones and writes the manifest list:
 - **Operation:** APPEND, DELETE or OVERWRITE, depending on whether there are data manifests, delete manifests or both.
@@ -106,6 +106,24 @@ It keeps the current snapshot's manifests, adds the new ones and writes the mani
 (a retry). The function refuses a **replaced table** (another UUID), and a changed **format version**, **current
 schema** or **default partition spec**. Without it, the request asserts the UUID of whatever table `metadata` belongs
 to. A catalog that rebases must pass it.
+
+### Input contract of `iceberg_copy_to_delete_manifest` and `iceberg_write_manifest_list`
+
+Both functions must see **their whole input in one call**. Limiting them to one thread is not enough. An input with
+several pipelines, such as the branches of a UNION ALL, finalizes once per pipeline, and DuckDB has no hook that runs
+once after all of them. So:
+
+- **Each function runs on one thread per pipeline** (`MaxThreads() == 1`).
+- **Each function refuses an input that reaches it in several parts.** The first part with rows produces the result.
+  Any later part with rows fails the query with *"its input reached it in several parts"*. Since the query fails, no
+  snapshot built from a partial input can be published. The files the first part wrote are left to maintenance.
+- **Combine inputs before passing them.** Use a materialized CTE
+  (`WITH x AS MATERIALIZED (... UNION ALL ...) SELECT * FROM f((SELECT * FROM x), ...)`), a temp table, or a bound
+  collection, as a catalog's commit does. A scan of one collection or table is one part.
+
+`iceberg_copy_to_manifest` has no such restriction: each part writes its own manifest, which is fine.
+`catalog_write_functions_safety.test` covers both functions with a direct UNION ALL (refused) and a materialized one
+(one deletion vector or one snapshot, readable after preparation).
 
 ### `iceberg_prepare_metadata(base_metadata, commit_request)` → one row
 
@@ -148,10 +166,12 @@ SELECT commit_request FROM iceberg_write_manifest_list((SELECT * FROM <manifest 
 SELECT * FROM iceberg_prepare_metadata('<pinned metadata.json>', '<commit_request>');
 ```
 
-Two binder rules matter:
+Three rules matter:
 - **A WITH clause containing a COPY must be the top level of its statement:** a SELECT, or `CREATE TABLE ... AS`. It
   can't be nested in a subquery or in `SET VARIABLE`.
 - **Table function arguments can't contain subqueries.** Pass the pinned `metadata.json` as a value or a variable.
+- **`iceberg_copy_to_delete_manifest` and `iceberg_write_manifest_list` need their input in one part.** Materialize
+  a UNION ALL first (see "Input contract").
 
 ### In a catalog's transaction (the Gravitino POC)
 
@@ -232,7 +252,7 @@ Two details worth knowing:
 | `catalog_agnostic/functions/iceberg_get_copy_options.test` | the copy options of plain, partitioned and transformed tables |
 | `catalog_agnostic/functions/iceberg_manifest_functions_sql.test` | plain SQL: COPY CTE → `iceberg_copy_to_manifest` → `iceberg_write_manifest_list`. Covers several data files, a partitioned table, empty input, and that staging publishes no snapshot |
 | `catalog_specifc/sql/prepare_metadata.test` | `iceberg_prepare_metadata`: the new metadata is readable, the table is unchanged until the pointer swap, the publication goes through the SQL catalog's pointer, and stale or foreign requests are rejected |
-| `catalog_specifc/sql/catalog_write_functions_safety.test` | one deletion vector for a 600,000-row V3 data file whose positions are read by several threads; `written_against` allows a rebase onto a newer version and refuses one onto a schema change or a replaced table |
+| `catalog_specifc/sql/catalog_write_functions_safety.test` | one deletion vector for a 600,000-row V3 data file whose positions are read by several threads; a UNION ALL input refused by both functions, and accepted once materialized; `written_against` allows a rebase onto a newer version and refuses one onto a schema change or a replaced table |
 | Gravitino extension, `test/sql/gravitino/*` (separate repository) | INSERT, DELETE and UPDATE in transactions; a DELETE spanning several chunks of stored rows; retries; a DELETE not rebased onto a concurrent commit; a commit of unknown outcome that keeps its files; the rejections above |
 
 The SQL catalog stands in for a pointer-swap catalog in these tests. It attaches its pointer table as
