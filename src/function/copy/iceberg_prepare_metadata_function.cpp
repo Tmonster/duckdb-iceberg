@@ -81,7 +81,8 @@ void PrepareMetadataFunction(ClientContext &context, TableFunctionInput &data, D
 	state.finished = true;
 
 	auto &base_location = bind_data.base_metadata_location;
-	auto base = IcebergTableMetadata::FromTableMetadata(IcebergMetastoreBackend::ReadMetadataFile(context, base_location));
+	auto base =
+	    IcebergTableMetadata::FromTableMetadata(IcebergMetastoreBackend::ReadMetadataFile(context, base_location));
 
 	auto document = JSONDocument::Parse(bind_data.commit_request.c_str(), bind_data.commit_request.size());
 	auto request = rest_api_objects::CommitTableRequest::FromJSON(document->GetRoot());

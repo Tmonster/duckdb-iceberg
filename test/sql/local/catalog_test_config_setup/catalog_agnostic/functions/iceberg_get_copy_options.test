@@ -29,8 +29,9 @@ FROM (SELECT unnest(columns) AS c FROM iceberg_get_copy_options('my_datalake.def
 id	INTEGER	id	true
 name	VARCHAR	"name"	true
 
+# the data directory of the table, wherever the catalog put the table: REST catalogs choose their own locations
 query I
-SELECT data_path LIKE '%/copy_options_plain/data'
+SELECT data_path LIKE '%/data'
 FROM iceberg_get_copy_options('my_datalake.default.copy_options_plain');
 ----
 true

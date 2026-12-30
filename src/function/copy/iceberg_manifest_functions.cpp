@@ -297,7 +297,8 @@ OperatorFinalizeResultType WriteManifestListFinal(ExecutionContext &context, Tab
 			// one thread per pipeline is not one call: an input of several pipelines (a UNION ALL) finalizes once
 			// per pipeline, and each part would be a snapshot of its own
 			throw InvalidInputException(
-			    "iceberg_write_manifest_list: its input reached it in several parts (e.g. the branches of a UNION ALL), "
+			    "iceberg_write_manifest_list: its input reached it in several parts (e.g. the branches of a UNION "
+			    "ALL), "
 			    "which would be separate snapshots. Materialize the input first, e.g. WITH manifests AS MATERIALIZED "
 			    "(...) SELECT * FROM iceberg_write_manifest_list((SELECT * FROM manifests), ...)");
 		}
@@ -403,9 +404,8 @@ TableFunctionSet IcebergFunctions::GetIcebergWriteManifestListFunction() {
 	                           .AddPositionalOnly("metadata", LogicalType::VARCHAR),
 	                       nullptr, WriteManifestListBind, WriteManifestListInitGlobal, WriteManifestListInitLocal);
 	// the metadata.json the manifests were written against, when the snapshot is built on a newer version (a retry)
-	function.GetSignature().WithTypedKwargs("options", [&](TypedKwargs &options) {
-		options.Add("written_against", LogicalType::VARCHAR);
-	});
+	function.GetSignature().WithTypedKwargs(
+	    "options", [&](TypedKwargs &options) { options.Add("written_against", LogicalType::VARCHAR); });
 	function.in_out_function = WriteManifestListFunction;
 	function.in_out_function_final = WriteManifestListFinal;
 	TableFunctionSet set("iceberg_write_manifest_list");

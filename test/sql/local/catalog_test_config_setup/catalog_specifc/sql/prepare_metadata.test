@@ -1,8 +1,9 @@
 # name: test/sql/local/catalog_test_config_setup/catalog_specifc/sql/prepare_metadata.test
 # description: iceberg_prepare_metadata prepares a pointer-swap publication: it applies a commit request to a pinned
+# group: [sql]
+
 #              base metadata.json and writes the next one, without publishing. The SQL catalog stands in for a
 #              pointer-swap catalog such as Glue: its pointer is swapped with a conditional UPDATE.
-# group: [sql]
 
 require-env CATALOG_TEST_CONFIG_SETUP sql
 
@@ -30,7 +31,7 @@ statement ok
 CREATE TEMP TABLE staged AS
 WITH copied AS (
     COPY (SELECT range::INTEGER + 100 AS id, 'new' AS name FROM range(5))
-    TO '__TEST_DIR__/prepare_new_rows.parquet'
+    TO '{TEST_DIR}/prepare_new_rows.parquet'
     (FORMAT parquet, FIELD_IDS {'id': 1, 'name': 2}, RETURN_STATS)
 )
 SELECT * FROM iceberg_copy_to_manifest((SELECT * FROM copied), getvariable('base'));

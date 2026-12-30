@@ -166,14 +166,16 @@ public:
 
 void IcebergWrittenManifest::KeepEntries(ClientContext &context, const string &path,
                                          vector<IcebergManifestEntry> entries) {
-	auto state = context.GetContext().GetRegisteredState().GetOrCreate<IcebergKeptManifestEntries>(IcebergKeptManifestEntries::KEY);
+	auto state = context.GetContext().GetRegisteredState().GetOrCreate<IcebergKeptManifestEntries>(
+	    IcebergKeptManifestEntries::KEY);
 	lock_guard<mutex> guard(state->lock);
 	state->entries[path] = std::move(entries);
 }
 
 vector<IcebergManifestEntry> IcebergWrittenManifest::ReadEntries(ClientContext &context,
-                                                                const IcebergTableMetadata &metadata) const {
-	auto state = context.GetContext().GetRegisteredState().Get<IcebergKeptManifestEntries>(IcebergKeptManifestEntries::KEY);
+                                                                 const IcebergTableMetadata &metadata) const {
+	auto state =
+	    context.GetContext().GetRegisteredState().Get<IcebergKeptManifestEntries>(IcebergKeptManifestEntries::KEY);
 	if (state) {
 		lock_guard<mutex> guard(state->lock);
 		auto kept = state->entries.find(manifest_path);

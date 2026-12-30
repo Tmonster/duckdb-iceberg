@@ -55,7 +55,8 @@ unique_ptr<FunctionData> DeleteManifestBind(ClientContext &context, TableFunctio
 	}
 	auto result = make_uniq<DeleteManifestBindData>();
 	result->metadata_path = input.inputs[1].GetValue<string>();
-	result->metadata = IcebergCatalogLookup::ResolveTableMetadata(context, result->metadata_path, IcebergOptions()).metadata;
+	result->metadata =
+	    IcebergCatalogLookup::ResolveTableMetadata(context, result->metadata_path, IcebergOptions()).metadata;
 	auto version = result->metadata->iceberg_version;
 	if (version < 2 || version > 3) {
 		throw NotImplementedException("iceberg_copy_to_delete_manifest supports Iceberg V2 and V3 tables, not V%d",
@@ -172,7 +173,8 @@ OperatorFinalizeResultType DeleteManifestFinal(ExecutionContext &context, TableF
 		if (global_state.finalized_rows) {
 			throw InvalidInputException(
 			    "iceberg_copy_to_delete_manifest: its input reached it in several parts (e.g. the branches of a UNION "
-			    "ALL), whose deletes of one data file would get separate deletion vectors. Materialize the input first, "
+			    "ALL), whose deletes of one data file would get separate deletion vectors. Materialize the input "
+			    "first, "
 			    "e.g. WITH deleted AS MATERIALIZED (...) SELECT * FROM iceberg_copy_to_delete_manifest((SELECT * FROM "
 			    "deleted), ...)");
 		}
