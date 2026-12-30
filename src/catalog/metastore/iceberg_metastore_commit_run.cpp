@@ -452,6 +452,9 @@ void IcebergMetastoreCommitRun::CommitTables(IcebergMetastoreCommit &commit, Ice
 void IcebergMetastoreCommitRun::DropTable(IcebergMetastoreCommit &commit) {
 	auto id = plan.DroppedTable();
 	auto base_location = commit.LoadMetadataLocation(id, IcebergEntryKind::TABLE);
+	if (backend.PurgeRequested() && !base_location.empty()) {
+		VerifyPurgeAllowed(base_location);
+	}
 	PublishEntry(commit, {id, IcebergEntryKind::TABLE, base_location, string()},
 	             [&]() { commit.DropEntry(id, IcebergEntryKind::TABLE); });
 	on_commit.push_back([this, base_location]() {
@@ -461,6 +464,27 @@ void IcebergMetastoreCommitRun::DropTable(IcebergMetastoreCommit &commit) {
 			PurgeTableFiles(context, metastore, base_location);
 		}
 	});
+}
+
+void IcebergMetastoreCommitRun::VerifyPurgeAllowed(const string &metadata_location) {
+	unique_ptr<IcebergTableMetadata> metadata;
+	try {
+		metadata = make_uniq<IcebergTableMetadata>(IcebergTableMetadata::FromTableMetadata(
+		    IcebergMetastoreBackend::ReadMetadataFile(context, metadata_location)));
+	} catch (std::exception &ex) {
+		// The drop goes ahead; the purge then keeps the files, as it can't list them either
+		DUCKDB_LOG(context, IcebergLogType,
+		           "Could not read the metadata of dropped table '%s' to check 'gc.enabled': %s", metadata_location,
+		           ex.what());
+		return;
+	}
+	// Like Iceberg's Spark catalog: a table with garbage collection disabled may share files with other tables, so it
+	// is not dropped at all rather than dropped without its files. Only 'true' (the default) allows the purge.
+	auto &properties = metadata->GetTableProperties();
+	auto entry = properties.find("gc.enabled");
+	if (entry != properties.end() && !StringUtil::CIEquals(entry->second, "true")) {
+		throw InvalidInputException("Cannot purge table: GC is disabled (deleting files may corrupt other tables)");
+	}
 }
 
 void IcebergMetastoreCommitRun::RenameTable(IcebergMetastoreCommit &commit) {

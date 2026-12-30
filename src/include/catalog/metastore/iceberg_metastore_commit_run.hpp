@@ -51,6 +51,8 @@ private:
 	void UpdateNamespaceProperties(IcebergMetastoreCommit &commit);
 	void CommitTables(IcebergMetastoreCommit &commit, IcebergStagedCommit &staged);
 	void DropTable(IcebergMetastoreCommit &commit);
+	//! PURGE_REQUESTED: throws if the table has garbage collection disabled ('gc.enabled')
+	void VerifyPurgeAllowed(const string &metadata_location);
 	void RenameTable(IcebergMetastoreCommit &commit);
 	//! Drops, then creates, the namespaces the transaction dropped and created again
 	void RecreateNamespaces(IcebergMetastoreCommit &commit);
