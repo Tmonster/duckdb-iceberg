@@ -43,8 +43,6 @@ IcebergMetastoreBackend::IcebergMetastoreBackend(unique_ptr<IcebergMetastore> me
 	capabilities.create_views = false;
 	capabilities.drop_namespace = IcebergDropNamespaceMode::RESTRICT;
 	capabilities.delete_written_files = remove_files_on_delete;
-	// A drop only removes the catalog entry, and a purge can list the files of every readable format version
-	capabilities.max_drop_table_version = MAX_ICEBERG_READ_VERSION;
 	metastore->GetCapabilities(capabilities);
 }
 

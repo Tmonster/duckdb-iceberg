@@ -29,10 +29,8 @@ ExpiredSnapshotFiles PlanExpiredSnapshotFiles(ClientContext &context, const Iceb
 
 //! Every file the table metadata at 'metadata_location' references, as Iceberg's CatalogUtil.dropTableData deletes
 //! them when a table is purged: the metadata file and those in its metadata log, the manifest lists of all snapshots,
-//! their manifests and the manifests' live data and delete files, and the statistics files. A v4 snapshot contributes
-//! its root manifest, the data files and deletion vectors it tracks, and the Parquet leaf or Avro manifests it
-//! references with their live data files, deletion vectors and delete files. Sorted, without duplicates. Throws if a
-//! file can't be read (e.g. an encrypted manifest), so that no partial list is returned.
+//! their manifests and the manifests' live data and delete files, and the statistics files. Sorted, without
+//! duplicates.
 vector<string> PlanTableFiles(ClientContext &context, const IcebergTableMetadata &metadata,
                               const string &metadata_location);
 

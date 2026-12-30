@@ -13,7 +13,6 @@
 #include "duckdb/common/unique_ptr.hpp"
 
 #include "catalog/iceberg_catalog_types.hpp"
-#include "common/iceberg_constants.hpp"
 
 namespace duckdb {
 
@@ -96,8 +95,6 @@ struct IcebergBackendCapabilities {
 	IcebergDropNamespaceMode drop_namespace = IcebergDropNamespaceMode::RESTRICT;
 	//! DuckDB may delete the files it wrote when a commit definitely failed
 	bool delete_written_files = true;
-	//! The highest format version of a table that can be dropped
-	int32_t max_drop_table_version = MAX_ICEBERG_WRITE_VERSION;
 };
 
 //! The type of a catalog backend, for typed access to the functionality of one backend type (Cast<T>())

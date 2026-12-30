@@ -3,7 +3,6 @@
 #include "maintenance/expire_snapshots_cleanup.hpp"
 
 #include "duckdb/common/helper.hpp"
-#include "duckdb/common/string_util.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "core/metadata/iceberg_table_metadata.hpp"
@@ -12,9 +11,6 @@
 #include "planning/metadata_io/avro/avro_scan.hpp"
 #include "planning/metadata_io/manifest/iceberg_manifest_reader.hpp"
 #include "storage/metadata/iceberg_snapshot_selection.hpp"
-#include "storage/metadata/avro/iceberg_avro_manifest_reader.hpp"
-#include "storage/metadata/parquet/parquet_manifest_reader.hpp"
-#include "common/iceberg_location.hpp"
 #include "iceberg_options.hpp"
 
 #include <algorithm>
@@ -55,104 +51,6 @@ void ReadLivePaths(ClientContext &context, const IcebergTableMetadata &metadata,
 	for (auto &entry : manifest_files[0].GetManifestEntries()) {
 		if (entry.status != IcebergManifestEntryStatusType::DELETED) {
 			paths.insert(entry.data_file.file_path);
-		}
-	}
-}
-
-//! A location in v4 metadata: relative to the table location, unless it has a URI scheme or is an absolute local path
-//! (as DuckDB writes the metadata-log and statistics entries)
-string ResolveV4Location(const string &table_location, const string &location) {
-	if (StringUtil::StartsWith(location, "/")) {
-		return location;
-	}
-	return IcebergLocation::ResolveTableRelativeLocation(table_location, location);
-}
-
-//! The files a tracked data file of a v4 manifest references: the data file, its deletion vector and its column files
-void AddTrackedDataFilePaths(const string &table_location, const IcebergTrackedDataFile &file,
-                             unordered_set<string> &paths) {
-	paths.insert(ResolveV4Location(table_location, file.location));
-	if (file.deletion_vector) {
-		paths.insert(ResolveV4Location(table_location, file.deletion_vector->location));
-	}
-	if (file.column_files) {
-		for (auto &column_file : *file.column_files) {
-			paths.insert(ResolveV4Location(table_location, column_file.location));
-		}
-	}
-}
-
-//! The live entries of an Avro data or delete manifest that a v4 root references. The root's mask of the manifest is
-//! not applied: a masked entry was live in an earlier snapshot, whose root may not mask it.
-void ReadRootAvroManifestPaths(ClientContext &context, const IcebergTableMetadata &metadata,
-                               const IcebergSnapshot &snapshot, shared_ptr<const IcebergManifestRef> ref,
-                               IcebergManifestContentType content, unordered_set<string> &paths) {
-	auto manifest = IcebergManifestFile::FromRootReference(metadata.GetLocation(), metadata, std::move(ref), content);
-	auto read = manifest_file::ReadManifest(manifest, metadata, ScanInfoFor(metadata, snapshot), context);
-	for (auto &entry : read.GetManifestEntries()) {
-		if (entry.status != IcebergManifestEntryStatusType::DELETED) {
-			paths.insert(entry.data_file.file_path);
-		}
-	}
-}
-
-//! The files a v4 snapshot reaches through its root manifest (Parquet): the root, the live data files and deletion
-//! vectors it tracks directly, and the live manifests it references (Parquet leaf manifests, or Avro data and delete
-//! manifests carried forward from an earlier format version) with their live entries. Manifests already in
-//! 'manifest_paths' were read for another snapshot; manifests are immutable, so they are read once.
-void ReadRootPaths(ClientContext &context, const IcebergTableMetadata &metadata, const IcebergSnapshot &snapshot,
-                   unordered_set<string> &manifest_paths, unordered_set<string> &paths) {
-	auto &table_location = metadata.GetLocation();
-	auto root_file = ParquetManifestReader::ResolveRootFile(table_location, *snapshot.root_manifest, {});
-	paths.insert(root_file.path);
-	auto root = make_shared_ptr<IcebergRootManifest>(ParquetManifestReader::ReadRoot(context, root_file));
-	for (auto &tracked : root->entries) {
-		if (auto data_file = std::get_if<IcebergTrackedDataFile>(&tracked)) {
-			if (data_file->tracking.IsLive()) {
-				AddTrackedDataFilePaths(table_location, *data_file, paths);
-			}
-			continue;
-		}
-		if (auto delete_manifest = std::get_if<IcebergDeleteManifestRef>(&tracked)) {
-			auto path = ResolveV4Location(table_location, delete_manifest->location);
-			if (!delete_manifest->tracking.IsLive() || !manifest_paths.insert(path).second) {
-				continue;
-			}
-			paths.insert(path);
-			ReadRootAvroManifestPaths(context, metadata, snapshot,
-			                          shared_ptr<const IcebergManifestRef>(root, delete_manifest),
-			                          IcebergManifestContentType::DELETE, paths);
-			continue;
-		}
-		auto &data_manifest = std::get<IcebergDataManifestRef>(tracked);
-		auto path = ResolveV4Location(table_location, data_manifest.location);
-		if (!data_manifest.tracking.IsLive() || !manifest_paths.insert(path).second) {
-			continue;
-		}
-		paths.insert(path);
-		auto leaf = std::get_if<IcebergLeafManifestRef>(&data_manifest.target);
-		if (!leaf) {
-			ReadRootAvroManifestPaths(context, metadata, snapshot,
-			                          shared_ptr<const IcebergManifestRef>(root, &data_manifest),
-			                          IcebergManifestContentType::DATA, paths);
-			continue;
-		}
-		if (leaf->column_files) {
-			for (auto &column_file : *leaf->column_files) {
-				paths.insert(ResolveV4Location(table_location, column_file.location));
-			}
-		}
-		if (data_manifest.key_metadata) {
-			throw NotImplementedException("Reading encrypted V4 leaf manifest '%s' is not supported",
-			                              data_manifest.location);
-		}
-		auto leaf_file = ParquetManifestReader::ResolveFile(table_location, data_manifest.location,
-		                                                    data_manifest.file_size_in_bytes, {});
-		// As for Avro manifests, the root's mask of the leaf is not applied
-		for (auto &entry : ParquetManifestReader::ReadLeaf(context, leaf_file).entries) {
-			if (entry.tracking.IsLive()) {
-				AddTrackedDataFilePaths(table_location, entry, paths);
-			}
 		}
 	}
 }
@@ -255,24 +153,15 @@ ExpiredSnapshotFiles PlanExpiredSnapshotFiles(ClientContext &context, const Iceb
 vector<string> PlanTableFiles(ClientContext &context, const IcebergTableMetadata &metadata,
                               const string &metadata_location) {
 	unordered_set<string> paths;
-	// V4 metadata can reference its files relative to the table location
-	const bool relative_locations = metadata.iceberg_version >= 4;
-	auto resolve = [&](const string &location) {
-		return relative_locations ? ResolveV4Location(metadata.GetLocation(), location) : location;
-	};
 	if (!metadata_location.empty()) {
 		paths.insert(metadata_location);
 	}
 	for (auto &entry : metadata.metadata_log) {
-		paths.insert(resolve(entry.metadata_file));
+		paths.insert(entry.metadata_file);
 	}
 	unordered_set<string> manifest_paths;
 	for (auto &entry : metadata.snapshots) {
 		auto &snapshot = entry.second;
-		if (snapshot.root_manifest) {
-			ReadRootPaths(context, metadata, snapshot, manifest_paths, paths);
-			continue;
-		}
 		if (!snapshot.manifest_list.empty()) {
 			paths.insert(snapshot.manifest_list);
 		} else if (snapshot.manifests.empty()) {
@@ -292,10 +181,10 @@ vector<string> PlanTableFiles(ClientContext &context, const IcebergTableMetadata
 		}
 	}
 	for (auto &entry : metadata.statistics) {
-		paths.insert(resolve(entry.path));
+		paths.insert(entry.path);
 	}
 	for (auto &entry : metadata.partition_statistics) {
-		paths.insert(resolve(entry.path));
+		paths.insert(entry.path);
 	}
 	return Sorted(paths);
 }
