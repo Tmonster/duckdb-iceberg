@@ -65,15 +65,9 @@ bool RemoveEmptyDirectories(FileSystem &fs, const string &directory) {
 	return empty;
 }
 
-//! Purges a dropped table after the drop was committed: like Iceberg's CatalogUtil.dropTableData, removes the files
-//! its metadata (at 'metadata_location') references rather than its directory, which another table may share (a
-//! renamed table keeps its location, and a location can be given explicitly). Only files under the location
-//! IcebergMetastore::PurgeLocation returns are removed, and then the directories under it that are left empty.
-//! Unlike dropTableData, which deletes every referenced file wherever it is, a referenced file outside the table
-//! location (e.g. a file added from elsewhere, or one written before the table's location was changed) is
-//! deliberately kept: it may belong to another table, or to data the catalog doesn't own.
-//! All files are listed before any is removed, so a table whose files can't all be listed keeps all of them. Nothing
-//! is thrown: the drop is committed, so failures are logged.
+//! Removes the files a dropped table's metadata references, once the drop is committed. Only files under
+//! IcebergMetastore::PurgeLocation are removed (the directory itself may be shared), then empty directories under it.
+//! Unlike Java's CatalogUtil.dropTableData, referenced files outside that location are kept. Failures are logged.
 void PurgeTableFiles(ClientContext &context, IcebergMetastore &metastore, const string &metadata_location) {
 	vector<string> paths;
 	string root;
