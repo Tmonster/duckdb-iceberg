@@ -28,6 +28,11 @@ IcebergCopyResultState::~IcebergCopyResultState() { // NOLINT: allow internal ex
 	}
 }
 
+void IcebergCopyResultState::RecordProducedPath(string path) {
+	lock_guard<mutex> guard(lock);
+	produced_paths.push_back(std::move(path));
+}
+
 void IcebergCopyResultState::RecordProducedPaths(DataChunk &chunk) {
 	lock_guard<mutex> guard(lock);
 	for (idx_t row = 0; row < chunk.size(); row++) {

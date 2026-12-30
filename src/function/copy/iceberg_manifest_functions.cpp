@@ -56,6 +56,9 @@ struct IcebergManifestFunctionData : public TableFunctionData {
 	shared_ptr<const IcebergTableMetadata> metadata;
 	//! Planned by Iceberg's own INSERT: keep the manifest's entries for it (IcebergWrittenManifest::KeepEntries)
 	bool keep_entries = false;
+	//! Whether iceberg_copy_to_manifest removes the files of its input when it fails. Always for SQL callers; Iceberg's
+	//! own INSERT follows its catalog (REMOVE_FILES_ON_DELETE), as for the files of its COPY
+	bool remove_files_on_error = true;
 };
 
 //===--------------------------------------------------------------------===//
@@ -76,15 +79,23 @@ unique_ptr<FunctionData> CopyToManifestBind(ClientContext &context, TableFunctio
 	return std::move(result);
 }
 
+//! The data files of the input belong to this function until it returns the manifest that references them: if the
+//! function fails, or the query does before the manifest row is returned, they are removed (for every caller). Once
+//! the row is returned, they are its consumer's
 struct CopyToManifestLocalState : public LocalTableFunctionState {
-	explicit CopyToManifestLocalState(ClientContext &context) : files(context) {
+	CopyToManifestLocalState(ClientContext &context, bool remove_files_on_error)
+	    : files(context, remove_files_on_error) {
 	}
 	IcebergCopyResultState files;
+	//! The statistics rows, decoded once every chunk's paths are recorded: decoding can fail (e.g. a NOT NULL
+	//! violation), and a COPY returns its files in several chunks
+	unique_ptr<ColumnDataCollection> statistics;
 };
 
 unique_ptr<LocalTableFunctionState> CopyToManifestInitLocal(ExecutionContext &context, TableFunctionInitInput &input,
                                                             GlobalTableFunctionState *global_state) {
-	return make_uniq<CopyToManifestLocalState>(context.client);
+	auto &bind_data = input.bind_data->Cast<IcebergManifestFunctionData>();
+	return make_uniq<CopyToManifestLocalState>(context.client, bind_data.remove_files_on_error);
 }
 
 OperatorResultType CopyToManifestFunction(ExecutionContext &context, TableFunctionInput &data, DataChunk &input,
@@ -104,9 +115,12 @@ OperatorResultType CopyToManifestFunction(ExecutionContext &context, TableFuncti
 	if (count < input.size()) {
 		input.Slice(sel, count);
 	}
-	// the data files become manifest entries: field ids, partition values and column metrics of the table
 	if (count > 0) {
-		state.files.AddFiles(input, bind_data.metadata_path, *bind_data.metadata);
+		state.files.RecordProducedPaths(input);
+		if (!state.statistics) {
+			state.statistics = make_uniq<ColumnDataCollection>(context.client, input.GetTypes());
+		}
+		state.statistics->Append(input);
 	}
 	output.SetChildCardinality(0);
 	return OperatorResultType::NEED_MORE_INPUT;
@@ -115,16 +129,26 @@ OperatorResultType CopyToManifestFunction(ExecutionContext &context, TableFuncti
 OperatorFinalizeResultType CopyToManifestFinal(ExecutionContext &context, TableFunctionInput &data, DataChunk &output) {
 	auto &bind_data = data.bind_data->Cast<IcebergManifestFunctionData>();
 	auto &state = data.local_state->Cast<CopyToManifestLocalState>();
+	if (state.statistics) {
+		// the data files become manifest entries: field ids, partition values and column metrics of the table
+		for (auto &chunk : state.statistics->Chunks()) {
+			state.files.AddFiles(chunk, bind_data.metadata_path, *bind_data.metadata);
+		}
+		state.statistics.reset();
+	}
 	auto entries = state.files.TakeEntries();
 	if (entries.empty()) {
 		output.SetChildCardinality(0);
 		return OperatorFinalizeResultType::FINISHED;
 	}
 	auto manifest = IcebergWrittenManifest::Write(context.client, *bind_data.metadata, entries);
+	state.files.RecordProducedPath(manifest.manifest_path);
 	if (bind_data.keep_entries) {
 		IcebergWrittenManifest::KeepEntries(context.client, manifest.manifest_path, std::move(entries));
 	}
 	manifest.Append(output);
+	// the manifest row is returned: the files are its consumer's now
+	state.files.MarkStaged();
 	output.SetChildCardinality(1);
 	return OperatorFinalizeResultType::FINISHED;
 }
@@ -374,7 +398,8 @@ TableFunctionSet IcebergFunctions::GetIcebergCopyToManifestFunction() {
 
 PhysicalOperator &IcebergFunctions::PlanCopyToManifest(ClientContext &context, PhysicalPlanGenerator &planner,
                                                        PhysicalOperator &copy, const string &table_name,
-                                                       shared_ptr<const IcebergTableMetadata> metadata) {
+                                                       shared_ptr<const IcebergTableMetadata> metadata,
+                                                       bool remove_files_on_error) {
 	if (metadata->iceberg_version < 2 || metadata->iceberg_version > 3) {
 		throw InternalException("iceberg_copy_to_manifest planned for a V%d table", metadata->iceberg_version);
 	}
@@ -384,6 +409,7 @@ PhysicalOperator &IcebergFunctions::PlanCopyToManifest(ClientContext &context, P
 	bind_data->metadata_path = table_name;
 	bind_data->metadata = std::move(metadata);
 	bind_data->keep_entries = true;
+	bind_data->remove_files_on_error = remove_files_on_error;
 	auto return_types = IcebergWrittenManifest::Types();
 	vector<ColumnIndex> column_ids;
 	for (idx_t i = 0; i < return_types.size(); i++) {

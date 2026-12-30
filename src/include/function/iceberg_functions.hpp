@@ -28,7 +28,8 @@ public:
 	//! writes its manifest, as other catalogs do by planning the function by name
 	static PhysicalOperator &PlanCopyToManifest(ClientContext &context, PhysicalPlanGenerator &planner,
 	                                            PhysicalOperator &copy, const string &table_name,
-	                                            shared_ptr<const IcebergTableMetadata> metadata);
+	                                            shared_ptr<const IcebergTableMetadata> metadata,
+	                                            bool remove_files_on_error);
 
 private:
 	static TableFunctionSet GetReadMumblingFunction();

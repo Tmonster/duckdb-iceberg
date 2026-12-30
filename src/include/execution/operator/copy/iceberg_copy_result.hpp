@@ -22,6 +22,8 @@ public:
 
 	//! Register output paths before decoding statistics that can fail.
 	void RecordProducedPaths(DataChunk &chunk);
+	//! Register one output path, e.g. a manifest, or a data file another operator wrote and handed on
+	void RecordProducedPath(string path);
 	//! The transaction takes ownership of these files once the caller stages them.
 	void MarkStaged() {
 		staged = true;
