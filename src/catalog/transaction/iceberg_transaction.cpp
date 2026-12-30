@@ -363,6 +363,11 @@ void IcebergTransaction::CleanupFiles() {
 			vector<string> data_files;
 			unordered_set<string> seen_paths;
 			for (const auto &pending : table.transaction_data->GetPendingManifests()) {
+				// the manifest an INSERT wrote when it finished
+				auto &written_manifest = pending.manifest.GetWrittenManifest();
+				if (written_manifest && seen_paths.insert(written_manifest->manifest_path).second) {
+					data_files.push_back(written_manifest->manifest_path);
+				}
 				for (const auto &entry : pending.manifest.GetEntries()) {
 					// Include superseded entries. Several deletion vectors can share one physical Puffin file.
 					const auto &path = entry.data_file.file_path;

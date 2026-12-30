@@ -3,6 +3,7 @@
 #include "storage/metadata/iceberg_table_metadata_io.hpp"
 #include "common/iceberg_location.hpp"
 #include "storage/metadata/iceberg_snapshot_writer.hpp"
+#include "storage/metadata/iceberg_written_manifest.hpp"
 
 #include "common/iceberg_utils.hpp"
 #include "core/metadata/iceberg_table_metadata.hpp"
@@ -81,14 +82,12 @@ IcebergManifestListEntry IcebergSnapshotWriter::WriteManifestFile(const IcebergM
 	auto metadata = GetWriteMetadata(source_metadata);
 	auto manifest = IcebergManifest::CreateFromEntries(context, *snapshot.sequence_number, table_metadata, metadata,
 	                                                   entries, first_row_id);
-	auto &fs = FileSystem::GetFileSystem(context);
-	auto path = fs.JoinPath(IcebergTableMetadataIO::GetMetadataPath(table_metadata, fs),
-	                        UUID::ToString(UUID::GenerateRandomUUID()) + "-m0.avro");
+	auto path = IcebergManifestWrites::NewManifestPath(context, table_metadata);
 	if (!manifest.min_sequence_number || *manifest.min_sequence_number > manifest.sequence_number) {
 		manifest.min_sequence_number = manifest.sequence_number;
 	}
 	created_metadata_files.push_back(path);
-	auto length = manifest_file::WriteToFile(table_metadata, metadata, entries, path, metadata_copy, db, context);
+	auto length = IcebergManifestWrites::WriteManifest(context, table_metadata, metadata, entries, path);
 	IcebergManifestFile file(std::move(path), length, snapshot.snapshot_id, std::move(manifest));
 	return IcebergManifestListEntry(std::move(file), std::move(metadata), std::move(entries));
 }
@@ -122,6 +121,24 @@ void IcebergSnapshotWriter::WriteManifest(const IcebergPendingManifest &pending)
 	AddExistingManifest(std::move(manifest));
 }
 
+void IcebergSnapshotWriter::AddWrittenManifest(const IcebergWrittenManifest &written) {
+	if (table_metadata.iceberg_version < 2) {
+		throw NotImplementedException("Adding a manifest written before its snapshot to a V%d table",
+		                              table_metadata.iceberg_version);
+	}
+	auto manifest = written.ToManifest(*snapshot.sequence_number);
+	if (written.content == IcebergManifestContentType::DELETE) {
+		// the summary counts delete files by kind (position deletes, deletion vectors): it needs the entries
+		snapshot.metrics.AddManifestEntries(IcebergManifestContentType::DELETE,
+		                                    written.ReadEntries(context, table_metadata));
+	} else {
+		snapshot.metrics.AddDataFiles(written.added_files_count, written.added_rows_count, written.added_files_size);
+	}
+	IcebergManifestFile file(written.manifest_path, written.manifest_length, snapshot.snapshot_id, std::move(manifest));
+	// V3: without a first row id the manifest gets the next ones, and its data files inherit them in order
+	AddExistingManifest(IcebergManifestListEntry(std::move(file)));
+}
+
 IcebergManifestListEntry IcebergSnapshotWriter::WriteReplacementManifest(const IcebergManifestMetadata &metadata,
                                                                          vector<IcebergManifestEntry> entries,
                                                                          optional<int64_t> first_row_id) {
@@ -149,7 +166,8 @@ IcebergWrittenSnapshot IcebergSnapshotWriter::Finish() && {
 		return {std::move(snapshot), {}};
 	}
 	created_metadata_files.push_back(snapshot.manifest_list);
-	manifest_list::WriteToFile(table_metadata, manifest_list, metadata_copy, db, context);
+	// every manifest list is written through IcebergManifestWrites, as iceberg_write_manifest_list's are
+	IcebergManifestWrites::WriteManifestList(context, table_metadata, manifest_list);
 	return {std::move(snapshot), manifest_list.TakeManifestListEntries()};
 }
 

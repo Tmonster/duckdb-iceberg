@@ -344,7 +344,8 @@ void IcebergTransactionData::AddSnapshotUpdate(ClientContext &context, unique_pt
 
 void IcebergTransactionData::AddSnapshot(ClientContext &context, IcebergSnapshotOperationType operation,
                                          vector<IcebergManifestEntry> &&data_files,
-                                         IcebergManifestDeletes &&altered_manifests, IcebergSnapshotSource source) {
+                                         IcebergManifestDeletes &&altered_manifests, IcebergSnapshotSource source,
+                                         optional<IcebergWrittenManifest> written_manifest) {
 	switch (operation) {
 	case IcebergSnapshotOperationType::APPEND:
 	case IcebergSnapshotOperationType::REPLACE:
@@ -358,7 +359,7 @@ void IcebergTransactionData::AddSnapshot(ClientContext &context, IcebergSnapshot
 	auto prepare = [&](IcebergAddSnapshot &snapshot, const IcebergTableMetadata &metadata) {
 		//! A REPLACE may only remove fully deleted files. A replacement CTAS can publish an empty append.
 		if (!data_files.empty()) {
-			snapshot.AddDataFiles(metadata, std::move(data_files));
+			snapshot.AddDataFiles(metadata, std::move(data_files), std::move(written_manifest));
 		}
 		//! A MERGE can select unmatched rows from an empty V4 table whose schema changes before commit.
 		snapshot.requires_current_schema = metadata.current_snapshot_id.has_value() ||

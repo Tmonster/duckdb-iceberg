@@ -108,6 +108,33 @@ IcebergDeleteFileWrite IcebergDeleteWriter::Materialize(ClientContext &context, 
 	return write;
 }
 
+IcebergDeleteFileWrite IcebergDeleteWriter::MaterializeForPartition(ClientContext &context,
+                                                                    const IcebergTableMetadata &metadata,
+                                                                    const IcebergPartition &partition,
+                                                                    const string &filename, set<idx_t> positions) {
+	IcebergDeleteFileWrite write {};
+	write.spec_id = partition.partition_spec_id;
+	write.entry.status = IcebergManifestEntryStatusType::ADDED;
+	auto &file = write.entry.data_file;
+	file.content = IcebergManifestEntryContentType::POSITION_DELETES;
+	file.partition_info = partition.fields;
+	file.referenced_data_file = filename;
+	// Filename bounds contain the raw UTF-8 bytes of the referenced path.
+	file.lower_bounds[MultiFileReader::DELETE_FILE_PATH_FIELD_ID] = Value::BLOB_RAW(filename);
+	file.upper_bounds[MultiFileReader::DELETE_FILE_PATH_FIELD_ID] = Value::BLOB_RAW(filename);
+	if (metadata.iceberg_version < 3) {
+		file.file_path =
+		    IcebergPositionDeleteWriter::DeleteFilePath(FileSystem::GetFileSystem(context), filename, "parquet");
+		WritePositionalDeleteFile(context, metadata, file, positions);
+		return write;
+	}
+	write.deletion_vector = IcebergDeletionVectorCodec::ToBlob(positions);
+	file.file_format = "puffin";
+	file.record_count = positions.size();
+	file.content_size_in_bytes = write.deletion_vector.size();
+	return write;
+}
+
 void IcebergDeleteWriteResult::Add(IcebergDeleteFileWrite &&write) {
 	updated_leaves.insert(write.updated_leaves.begin(), write.updated_leaves.end());
 	for (const auto &file : write.superseded_files) {

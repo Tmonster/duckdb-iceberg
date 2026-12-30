@@ -41,6 +41,9 @@ public:
 
 public:
 	static IcebergCopyOptions Bind(ClientContext &context, const IcebergCopyInput &copy_input);
+	//! An expression of the copy options (projection, sort order) as SQL over the columns `input_names` of the
+	//! child plan, using only registered functions: iceberg_get_copy_options returns them to other catalogs
+	static string ExpressionToSQL(const Expression &expression, const vector<string> &input_names);
 	//! Direct identity keys use the written column names in both the COPY layout and its returned partition map.
 	static bool CanWriteIdentityPartitionsDirectly(const IcebergPartitionSpec &spec, const IcebergTableSchema &schema);
 

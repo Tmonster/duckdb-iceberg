@@ -4,6 +4,7 @@
 #include "catalog/transaction/iceberg_transaction_data.hpp"
 #include "catalog/transaction/iceberg_commit_state.hpp"
 #include "storage/metadata/iceberg_snapshot_writer.hpp"
+#include "storage/metadata/iceberg_written_manifest.hpp"
 
 namespace duckdb {
 
@@ -31,6 +32,10 @@ void IcebergAddSnapshot::CreateUpdate(DatabaseInstance &db, ClientContext &conte
 	}
 	auto writer =
 	    commit_state.CreateSnapshotWriter(schema_id, operation, manifest_deletes ? &*manifest_deletes : nullptr);
+	// A manifest written when its statement finished is only added to the manifest list, unless a later statement of
+	// the transaction invalidated files: the written manifest may hold them, so the entries are written again
+	auto &transaction_data = commit_state.table_info.transaction_data;
+	bool use_written = !manifest_deletes && !(transaction_data && transaction_data->HasInvalidatedFiles());
 	// A staged snapshot or a concurrent append may have moved the target files since the scan.
 	auto parent = commit_state.GetLatestSnapshot();
 	if ((operation == IcebergSnapshotOperationType::DELETE || operation == IcebergSnapshotOperationType::OVERWRITE) &&
@@ -39,7 +44,11 @@ void IcebergAddSnapshot::CreateUpdate(DatabaseInstance &db, ClientContext &conte
 		writer.row_delta.updated_leaves = &updated_leaves;
 	}
 	for (const auto &manifest : pending_manifests) {
-		writer.WriteManifest(manifest);
+		if (use_written && manifest.GetWrittenManifest()) {
+			writer.AddWrittenManifest(*manifest.GetWrittenManifest());
+		} else {
+			writer.WriteManifest(manifest);
+		}
 	}
 	auto written = std::move(writer).Finish();
 	for (auto &property : summary_properties) {
@@ -48,9 +57,13 @@ void IcebergAddSnapshot::CreateUpdate(DatabaseInstance &db, ClientContext &conte
 	commit_state.AddWrittenSnapshot(std::move(written));
 }
 
-void IcebergAddSnapshot::AddDataFiles(const IcebergTableMetadata &metadata, vector<IcebergManifestEntry> &&data_files) {
+void IcebergAddSnapshot::AddDataFiles(const IcebergTableMetadata &metadata, vector<IcebergManifestEntry> &&data_files,
+                                      optional<IcebergWrittenManifest> written_manifest) {
 	pending_manifests.emplace_back(
 	    IcebergManifestMetadata::FromTableMetadata(metadata, IcebergManifestContentType::DATA), std::move(data_files));
+	if (written_manifest) {
+		pending_manifests.back().SetWrittenManifest(std::move(*written_manifest));
+	}
 }
 
 void IcebergAddSnapshot::AddDeleteFiles(const IcebergTableMetadata &metadata,

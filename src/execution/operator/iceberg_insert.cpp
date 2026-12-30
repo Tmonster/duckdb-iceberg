@@ -1,5 +1,6 @@
 #include "execution/operator/iceberg_insert.hpp"
 
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/planner/expression_binder/table_function_binder.hpp"
@@ -19,6 +20,7 @@
 #include "execution/operator/copy/iceberg_copy_to_file.hpp"
 #include "execution/operator/iceberg_update.hpp"
 #include "execution/operator/iceberg_written_files.hpp"
+#include "function/iceberg_functions.hpp"
 #include "iceberg_options.hpp"
 
 namespace duckdb {
@@ -43,6 +45,12 @@ public:
 
 	//! UPDATE and INSERT OVERWRITE decode COPY statistics after registering every chunk's paths for cleanup.
 	unique_ptr<ColumnDataCollection> returned_files;
+	//! The manifests iceberg_copy_to_manifest wrote, when it is the input (IcebergInsert::manifest_rows)
+	mutex manifest_lock;
+	vector<IcebergWrittenManifest> written_manifests;
+	//! Their entries, which the transaction keeps for its scans and later deletes
+	vector<IcebergManifestEntry> manifest_entries;
+	atomic<idx_t> manifest_row_count {0};
 };
 
 unique_ptr<GlobalSinkState> IcebergInsert::GetGlobalSinkState(ClientContext &context) const {
@@ -74,6 +82,23 @@ const IcebergTableSchemaVersion &IcebergInsert::GetEffectiveTable() const {
 SinkResultType IcebergInsert::Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const {
 	auto &global_state = input.global_state.Cast<IcebergInsertGlobalState>();
 
+	if (manifest_rows) {
+		// iceberg_copy_to_manifest hands its files on with each row: from here on, this insert removes them if it
+		// fails before staging them (as it does for COPY output: INSERT OVERWRITE, UPDATE)
+		auto &metadata = GetEffectiveTable().table_info.GetMetadata();
+		lock_guard<mutex> guard(global_state.manifest_lock);
+		for (idx_t row = 0; row < chunk.size(); row++) {
+			auto manifest = IcebergWrittenManifest::FromChunk(chunk, row);
+			global_state.RecordProducedPath(manifest.manifest_path);
+			for (auto &entry : manifest.ReadEntries(context.client, metadata)) {
+				global_state.RecordProducedPath(entry.data_file.file_path);
+				global_state.manifest_entries.push_back(std::move(entry));
+			}
+			global_state.manifest_row_count += NumericCast<idx_t>(manifest.added_rows_count);
+			global_state.written_manifests.push_back(std::move(manifest));
+		}
+		return SinkResultType::NEED_MORE_INPUT;
+	}
 	if (overwrite || update) {
 		//! Record all produced paths before interpreting statistics, which can itself fail. The copy returns its
 		//! files in chunks, so Finalize interprets them, once the paths of every chunk are recorded
@@ -96,7 +121,8 @@ SinkResultType IcebergInsert::Sink(ExecutionContext &context, DataChunk &chunk, 
 SourceResultType IcebergInsert::GetDataInternal(ExecutionContext &context, DataChunk &chunk,
                                                 OperatorSourceInput &input) const {
 	auto &global_state = sink_state->Cast<IcebergInsertGlobalState>();
-	chunk.data[0].Append(Value::BIGINT(global_state.RowCount()));
+	auto row_count = manifest_rows ? global_state.manifest_row_count.load() : global_state.RowCount();
+	chunk.data[0].Append(Value::BIGINT(NumericCast<int64_t>(row_count)));
 	chunk.SetChildCardinality(1);
 	return SourceResultType::FINISHED;
 }
@@ -122,6 +148,15 @@ SinkFinalizeType IcebergInsert::Finalize(Pipeline &pipeline, Event &event, Clien
 
 	auto &iceberg_transaction = IcebergTransaction::Get(context, table_info.catalog);
 	auto written_files = global_state.TakeEntries();
+	if (manifest_rows) {
+		// the transaction keeps the data files of its snapshots, which its scans and later deletes read: they are
+		// the entries of the manifests iceberg_copy_to_manifest wrote
+		lock_guard<mutex> guard(global_state.manifest_lock);
+		for (auto &entry : global_state.manifest_entries) {
+			written_files.push_back(std::move(entry));
+		}
+		global_state.manifest_entries.clear();
+	}
 	auto files = IcebergWrittenFiles::Collect(written_files);
 	if (overwrite) {
 		//! INSERT OVERWRITE: one snapshot that removes the replaced files and adds the written ones
@@ -135,6 +170,21 @@ SinkFinalizeType IcebergInsert::Finalize(Pipeline &pipeline, Event &event, Clien
 		// A replacement CTAS publishes an append even for zero rows; later empty INSERTs remain no-ops.
 		if (!written_files.empty() ||
 		    (ctas_copy_op && table_info.transaction_data && table_info.transaction_data->ReplacesTable())) {
+			// An INSERT's manifest was written by iceberg_copy_to_manifest, as for other catalogs: the commit then
+			// only adds it to the manifest list (iceberg_write_manifest_list)
+			optional<IcebergWrittenManifest> written_manifest;
+			if (manifest_rows) {
+				if (global_state.written_manifests.size() == 1) {
+					written_manifest = std::move(global_state.written_manifests[0]);
+				} else {
+					// one snapshot entry holds one written manifest: the commit writes the entries again, so the
+					// manifests written here are not needed
+					auto &fs = FileSystem::GetFileSystem(context);
+					for (auto &manifest : global_state.written_manifests) {
+						fs.TryRemoveFile(manifest.manifest_path);
+					}
+				}
+			}
 			ApplyTableUpdate(
 			    context, table_info, iceberg_transaction,
 			    [&](IcebergTable &tbl) {
@@ -143,7 +193,8 @@ SinkFinalizeType IcebergInsert::Finalize(Pipeline &pipeline, Event &event, Clien
 				    transaction_data.AddSnapshot(context, IcebergSnapshotOperationType::APPEND,
 				                                 std::move(written_files), std::move(empty_deletes),
 				                                 merge_action ? IcebergSnapshotSource::MERGE
-				                                              : IcebergSnapshotSource::INSERT);
+				                                              : IcebergSnapshotSource::INSERT,
+				                                 std::move(written_manifest));
 			    },
 			    MAX_ICEBERG_APPEND_VERSION);
 		}
@@ -221,7 +272,17 @@ PhysicalOperator &IcebergCatalog::PlanInsert(ClientContext &context, PhysicalPla
 	IcebergCopyInput copy_input(context, table_metadata, schema);
 	auto &insert = planner.Make<IcebergInsert>(op, updated_table_entry, op.column_index_map);
 	auto &physical_copy = IcebergCopyToFile::Plan(context, planner, copy_input, plan);
-	insert.children.push_back(physical_copy);
+	if (table_metadata.iceberg_version >= 2 && table_metadata.iceberg_version <= 3) {
+		// as other catalogs plan it: iceberg_copy_to_manifest writes the manifest of the data files, the commit
+		// writes the manifest list (V4 snapshots have no manifest list: their manifests are written at commit)
+		auto &to_manifest = IcebergFunctions::PlanCopyToManifest(
+		    context, planner, physical_copy, table_entry.name.GetIdentifierName(), updated_table.GetMetadataOwner(),
+		    table_entry.table_info.catalog.GetBackend().Capabilities().delete_written_files);
+		insert.Cast<IcebergInsert>().manifest_rows = true;
+		insert.children.push_back(to_manifest);
+	} else {
+		insert.children.push_back(physical_copy);
+	}
 
 	return insert;
 }

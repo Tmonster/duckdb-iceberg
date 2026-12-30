@@ -68,7 +68,8 @@ public:
 
 	void AddSnapshot(ClientContext &context, IcebergSnapshotOperationType operation,
 	                 vector<IcebergManifestEntry> &&data_files, IcebergManifestDeletes &&altered_manifests,
-	                 IcebergSnapshotSource source);
+	                 IcebergSnapshotSource source,
+	                 optional<IcebergWrittenManifest> written_manifest = optional<IcebergWrittenManifest>());
 	void AddDeleteSnapshot(ClientContext &context, partitioned_manifest_entry_map_t &&delete_files,
 	                       IcebergManifestDeletes &&altered_manifests, IcebergSnapshotSource source,
 	                       unordered_set<string> updated_leaves = {});

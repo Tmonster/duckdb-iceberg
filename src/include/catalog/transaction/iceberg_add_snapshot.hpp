@@ -39,7 +39,10 @@ public:
 	IcebergRetryPolicy GetRetryPolicy() const override;
 	void CreateUpdate(DatabaseInstance &db, ClientContext &context, IcebergCommitState &commit_state) const override;
 	const list<IcebergPendingManifest> &GetPendingManifests() const;
-	void AddDataFiles(const IcebergTableMetadata &metadata, vector<IcebergManifestEntry> &&data_files);
+	//! `written_manifest`: the manifest the statement already wrote of these files (iceberg_copy_to_manifest), which
+	//! the commit adds to the manifest list instead of writing the files again
+	void AddDataFiles(const IcebergTableMetadata &metadata, vector<IcebergManifestEntry> &&data_files,
+	                  optional<IcebergWrittenManifest> written_manifest = optional<IcebergWrittenManifest>());
 	void AddDeleteFiles(const IcebergTableMetadata &metadata, partitioned_manifest_entry_map_t &&delete_files);
 	//! Moves another MERGE action's manifests here; the caller merges its file invalidations separately.
 	void Merge(IcebergAddSnapshot &other);

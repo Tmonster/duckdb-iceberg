@@ -11,6 +11,7 @@ add_library(
   iceberg_snapshot_writer.cpp
   iceberg_table_metadata_io.cpp
   iceberg_table_metadata_json.cpp
+  iceberg_written_manifest.cpp
   mumbling_bitmap.cpp)
 set(ALL_OBJECT_FILES
     ${ALL_OBJECT_FILES} $<TARGET_OBJECTS:iceberg_storage_metadata>

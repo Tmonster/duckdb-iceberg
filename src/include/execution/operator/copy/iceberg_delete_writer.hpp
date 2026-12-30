@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/metadata/manifest/iceberg_manifest.hpp"
+#include "core/metadata/partition/iceberg_partition.hpp"
 #include "core/metadata/puffin/iceberg_puffin_metadata.hpp"
 #include "catalog/transaction/iceberg_transaction_metadata.hpp"
 
@@ -49,6 +50,12 @@ struct IcebergDeleteWriter {
 	static IcebergDeleteFileWrite Materialize(ClientContext &context, const IcebergTableMetadata &metadata,
 	                                          const IcebergMultiFileList &files, const string &filename,
 	                                          set<idx_t> positions);
+	//! For a catalog other than Iceberg's own (iceberg_copy_to_delete_manifest), which knows the data file's partition
+	//! from the table's manifests instead of a scan. A V3 data file must not have a deletion vector yet: the new one
+	//! would have to retire it
+	static IcebergDeleteFileWrite MaterializeForPartition(ClientContext &context, const IcebergTableMetadata &metadata,
+	                                                      const IcebergPartition &partition, const string &filename,
+	                                                      set<idx_t> positions);
 	static IcebergPuffinBlobMetadata VectorMetadata(const IcebergDataFile &file);
 	static void WriteDeletionVectors(ClientContext &context, vector<reference<IcebergDeleteFileWrite>> &inputs);
 	static IcebergDeleteWriteResult WriteEqualityDelete(ClientContext &context, const IcebergTableMetadata &metadata,
