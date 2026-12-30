@@ -1,0 +1,56 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_specifc/sql/drop_v4_table.test
+# description: Like the REST catalogs, the Iceberg SQL catalog refuses to drop a format version 4 table, also with PURGE_REQUESTED
+# group: [sql]
+
+require-env CATALOG_TEST_CONFIG_SETUP sql
+
+include test/sql/init_requires
+
+statement ok
+ATTACH '{TEST_DIR}/drop_v4_wh' AS cat (TYPE ICEBERG, CATALOG_TYPE 'sql',
+	URI 'duckdb:{TEST_DIR}/drop_v4_catalog.duckdb', PURGE_REQUESTED true);
+
+statement ok
+CREATE SCHEMA cat.ns;
+
+statement ok
+CREATE TABLE cat.ns.t (id INT) WITH ('format-version' = 4);
+
+statement ok
+INSERT INTO cat.ns.t VALUES (1), (2);
+
+statement ok
+CREATE TABLE files_before AS SELECT file FROM glob('{TEST_DIR}/drop_v4_wh/ns/t/**');
+
+statement error
+DROP TABLE cat.ns.t;
+----
+This operation is not supported for Iceberg format-version 4 tables
+
+# The table is still registered and readable, and none of its files was removed
+query I
+SELECT sum(id) FROM cat.ns.t;
+----
+3
+
+query II
+SELECT
+	(SELECT count(*) FROM files_before) > 0,
+	(SELECT count(*) FROM files_before WHERE file NOT IN (SELECT file FROM glob('{TEST_DIR}/drop_v4_wh/ns/t/**')));
+----
+true	0
+
+# A format version 3 table in the same catalog is dropped and purged
+statement ok
+CREATE TABLE cat.ns.v3 (id INT) WITH ('format-version' = 3);
+
+statement ok
+INSERT INTO cat.ns.v3 VALUES (1);
+
+statement ok
+DROP TABLE cat.ns.v3;
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/drop_v4_wh/ns/v3/**');
+----
+0

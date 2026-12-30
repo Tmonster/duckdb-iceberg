@@ -68,6 +68,10 @@ string IcebergMetastore::WriteMetadata(ClientContext &context, IcebergMetastoreC
 	return IcebergClientCommit::WriteMetadataFile(context, metadata, base, base_location, metadata_directory);
 }
 
+string IcebergMetastore::PurgeLocation(const IcebergTableMetadata &metadata) const {
+	return string();
+}
+
 void IcebergMetastore::OnDetach(ClientContext &context) {
 }
 

@@ -1,0 +1,113 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_specifc/sql/purge_v1_inline_manifests.test
+# description: Purging a dropped table removes the manifests a legacy v1 snapshot lists inline, and their data files
+# group: [sql]
+
+require-env CATALOG_TEST_CONFIG_SETUP sql
+
+include test/sql/init_requires
+
+require json
+
+statement ok
+ATTACH '{TEMP_DIR_ABSOLUTE}/purge_v1_wh' AS cat (TYPE ICEBERG, CATALOG_TYPE 'sql',
+	URI 'duckdb:{TEMP_DIR_ABSOLUTE}/purge_v1_catalog.duckdb', PURGE_REQUESTED true);
+
+statement ok
+CREATE SCHEMA cat.ns;
+
+statement ok
+CREATE TABLE cat.ns.other AS SELECT 42 AS i;
+
+statement ok
+CREATE TABLE cat.ns.legacy (id INT, category VARCHAR) PARTITIONED BY (category);
+
+statement ok
+INSERT INTO cat.ns.legacy VALUES (1, 'alpha'), (2, 'beta'), (3, 'alpha');
+
+# DuckDB doesn't write v1 tables, and a v1 snapshot that lists its manifests inline ('manifests') rather than in a
+# manifest list is deprecated, so the table is rewritten as one: its manifest as a v1 manifest, and its metadata as v1
+# with the snapshot listing that manifest inline
+statement ok
+SET VARIABLE metadata_location = (SELECT metadata_location FROM __iceberg_sql_cat.iceberg_tables WHERE table_name = 'legacy');
+
+statement ok
+SET VARIABLE manifest = (SELECT any_value(manifest_path) FROM iceberg_metadata('cat.ns.legacy'));
+
+statement ok
+COPY (
+	SELECT status, snapshot_id,
+		{file_path: data_file.file_path, file_format: data_file.file_format, partition: data_file.partition,
+		 record_count: data_file.record_count, file_size_in_bytes: data_file.file_size_in_bytes,
+		 block_size_in_bytes: 67108864::BIGINT} AS data_file
+	FROM read_avro(getvariable('manifest'))
+) TO '{TEMP_DIR_ABSOLUTE}/purge_v1_wh/ns/legacy/metadata/inline-m0.avro' (FORMAT AVRO,
+	METADATA {'schema-id': '0', 'partition-spec-id': '0', 'format-version': '1'},
+	FIELD_IDS {status: 0, snapshot_id: 1, data_file: {__duckdb_field_id: 2, file_path: 100, file_format: 101,
+		partition: {__duckdb_field_id: 102, category: 1000}, record_count: 103, file_size_in_bytes: 104, block_size_in_bytes: 105}});
+
+statement ok
+SET VARIABLE legacy_metadata = (
+	SELECT json_merge_patch(m, json_object('format-version', 1,
+		'snapshots', json_array(json_merge_patch(m->'snapshots'->0, json_object('manifest-list', NULL::JSON,
+			'manifests', ['{TEMP_DIR_ABSOLUTE}/purge_v1_wh/ns/legacy/metadata/inline-m0.avro'])))))
+	FROM (SELECT content::JSON AS m FROM read_text(getvariable('metadata_location')))
+);
+
+query III
+SELECT getvariable('legacy_metadata')->>'format-version', getvariable('legacy_metadata')->'snapshots'->0->>'manifest-list',
+	json_array_length(getvariable('legacy_metadata')->'snapshots'->0->'manifests');
+----
+1	NULL	1
+
+statement ok
+COPY (SELECT getvariable('legacy_metadata')::VARCHAR)
+TO '{TEMP_DIR_ABSOLUTE}/purge_v1_wh/ns/legacy/metadata/legacy.metadata.json'
+	(FORMAT CSV, HEADER false, DELIMITER '\t', QUOTE '', ESCAPE '');
+
+statement ok
+UPDATE __iceberg_sql_cat.iceberg_tables
+SET metadata_location = '{TEMP_DIR_ABSOLUTE}/purge_v1_wh/ns/legacy/metadata/legacy.metadata.json'
+WHERE table_name = 'legacy';
+
+# Reattach, so the table is loaded from the rewritten metadata
+statement ok
+DETACH cat;
+
+statement ok
+ATTACH '{TEMP_DIR_ABSOLUTE}/purge_v1_wh' AS cat (TYPE ICEBERG, CATALOG_TYPE 'sql',
+	URI 'duckdb:{TEMP_DIR_ABSOLUTE}/purge_v1_catalog.duckdb', PURGE_REQUESTED true);
+
+query II
+SELECT id, category FROM cat.ns.legacy ORDER BY id;
+----
+1	alpha
+2	beta
+3	alpha
+
+# The files the rewritten metadata no longer references: the metadata file it replaces, and that metadata's manifest
+# list and manifest
+statement ok
+CREATE TABLE unreferenced AS
+SELECT unnest([getvariable('metadata_location'), getvariable('manifest'),
+	(SELECT content::JSON->'snapshots'->0->>'manifest-list' FROM read_text(getvariable('metadata_location')))]) AS file;
+
+query I
+SELECT count(*) FROM glob('{TEMP_DIR_ABSOLUTE}/purge_v1_wh/ns/legacy/**') WHERE file IN (SELECT file FROM unreferenced);
+----
+3
+
+statement ok
+DROP TABLE cat.ns.legacy;
+
+# The metadata file, the inline manifest and the data files it lists are removed; the unreferenced files are kept
+query I
+SELECT list_sort(list(file)) = (SELECT list_sort(list(file)) FROM unreferenced)
+FROM glob('{TEMP_DIR_ABSOLUTE}/purge_v1_wh/ns/legacy/**');
+----
+true
+
+# Other tables are left alone
+query I
+SELECT i FROM cat.ns.other;
+----
+42

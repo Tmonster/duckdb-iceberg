@@ -65,6 +65,7 @@ public:
 
 	string DefaultTableLocation(ClientContext &context, const IcebergEntryId &id, IcebergNewTable &table) override;
 	unique_ptr<IcebergMetastoreCommit> BeginCommit(ClientContext &context) override;
+	string PurgeLocation(const IcebergTableMetadata &metadata) const override;
 	void OnDetach(ClientContext &context) override;
 
 public:
@@ -93,6 +94,8 @@ private:
 	void InitializeCatalogTables(Connection &connection);
 	//! Detaches the catalog database, logging why and any error
 	void DetachDatabase(ClientContext &context, Connection &connection, const string &reason);
+	//! Whether 'location' is inside the warehouse
+	bool InWarehouse(const string &location) const;
 
 private:
 	DatabaseInstance &db;

@@ -35,8 +35,9 @@ IcebergMetastoreLoadedTable::GetMetadata(ClientContext &context, const IcebergTa
 // IcebergMetastoreBackend
 //===--------------------------------------------------------------------===//
 
-IcebergMetastoreBackend::IcebergMetastoreBackend(unique_ptr<IcebergMetastore> metastore_p, bool remove_files_on_delete)
-    : IcebergCatalogBackend(TYPE), metastore(std::move(metastore_p)) {
+IcebergMetastoreBackend::IcebergMetastoreBackend(unique_ptr<IcebergMetastore> metastore_p, bool purge_requested,
+                                                 bool remove_files_on_delete)
+    : IcebergCatalogBackend(TYPE), metastore(std::move(metastore_p)), purge_requested(purge_requested) {
 	capabilities.list_views = false;
 	capabilities.load_views = false;
 	capabilities.create_views = false;

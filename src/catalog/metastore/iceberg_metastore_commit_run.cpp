@@ -42,6 +42,77 @@ string InjectedFault(ClientContext &context) {
 	return string();
 }
 
+//! Removes the directories under 'directory' that are empty, and 'directory' if it is then empty. Returns whether
+//! it was removed.
+bool RemoveEmptyDirectories(FileSystem &fs, const string &directory) {
+	bool empty = true;
+	vector<string> subdirectories;
+	fs.ListFiles(directory, [&](const string &name, bool is_directory) {
+		if (is_directory) {
+			subdirectories.push_back(name);
+		} else {
+			empty = false;
+		}
+	});
+	for (auto &subdirectory : subdirectories) {
+		if (!RemoveEmptyDirectories(fs, fs.JoinPath(directory, subdirectory))) {
+			empty = false;
+		}
+	}
+	if (empty) {
+		fs.RemoveDirectory(directory);
+	}
+	return empty;
+}
+
+//! Removes the files a dropped table's metadata references, once the drop is committed. Only files under
+//! IcebergMetastore::PurgeLocation are removed (the directory itself may be shared), then empty directories under it.
+//! Unlike Java's CatalogUtil.dropTableData, referenced files outside that location are kept. Failures are logged.
+void PurgeTableFiles(ClientContext &context, IcebergMetastore &metastore, const string &metadata_location) {
+	vector<string> paths;
+	string root;
+	try {
+		auto metadata = IcebergTableMetadata::FromTableMetadata(
+		    IcebergMetastoreBackend::ReadMetadataFile(context, metadata_location));
+		root = metastore.PurgeLocation(metadata);
+		if (root.empty()) {
+			DUCKDB_LOG(context, IcebergLogType,
+			           "Keeping the files of dropped table at '%s': its location is outside the warehouse",
+			           metadata.GetLocation());
+			return;
+		}
+		paths = PlanTableFiles(context, metadata, metadata_location);
+	} catch (std::exception &ex) {
+		DUCKDB_LOG(context, IcebergLogType, "Could not list the files of dropped table '%s', keeping all of them: %s",
+		           metadata_location, ex.what());
+		return;
+	}
+	auto &fs = FileSystem::GetFileSystem(context);
+	StringUtil::RTrim(root, "/");
+	const auto prefix = root + "/";
+	idx_t removed = 0;
+	for (auto &path : paths) {
+		if (!StringUtil::StartsWith(path, prefix)) {
+			continue;
+		}
+		try {
+			removed += fs.TryRemoveFile(path);
+		} catch (std::exception &ex) {
+			DUCKDB_LOG(context, IcebergLogType, "Could not purge file '%s' of dropped table: %s", path, ex.what());
+		}
+	}
+	DUCKDB_LOG(context, IcebergLogType, "Purged %llu file(s) of dropped table at '%s'", static_cast<uint64_t>(removed),
+	           root);
+	try {
+		if (!FileSystem::IsRemoteFile(root) && fs.DirectoryExists(root)) {
+			RemoveEmptyDirectories(fs, root);
+		}
+	} catch (std::exception &ex) {
+		DUCKDB_LOG(context, IcebergLogType, "Could not remove the empty directories of dropped table at '%s': %s", root,
+		           ex.what());
+	}
+}
+
 } // namespace
 
 IcebergMetastoreCommitRun::IcebergMetastoreCommitRun(IcebergMetastoreBackend &backend, ClientContext &context,
@@ -375,10 +446,39 @@ void IcebergMetastoreCommitRun::CommitTables(IcebergMetastoreCommit &commit, Ice
 void IcebergMetastoreCommitRun::DropTable(IcebergMetastoreCommit &commit) {
 	auto id = plan.DroppedTable();
 	auto base_location = commit.LoadMetadataLocation(id, IcebergEntryKind::TABLE);
-	// The table's files are kept: purging them (PURGE_REQUESTED) is not supported for metastore catalogs yet
+	if (backend.PurgeRequested() && !base_location.empty()) {
+		VerifyPurgeAllowed(base_location);
+	}
 	PublishEntry(commit, {id, IcebergEntryKind::TABLE, base_location, string()},
 	             [&]() { commit.DropEntry(id, IcebergEntryKind::TABLE); });
-	on_commit.push_back([this]() { plan.OnTableDropped(context); });
+	on_commit.push_back([this, base_location]() {
+		plan.OnTableDropped(context);
+		// PURGE_REQUESTED: only once the drop is committed
+		if (backend.PurgeRequested() && !base_location.empty()) {
+			PurgeTableFiles(context, metastore, base_location);
+		}
+	});
+}
+
+void IcebergMetastoreCommitRun::VerifyPurgeAllowed(const string &metadata_location) {
+	unique_ptr<IcebergTableMetadata> metadata;
+	try {
+		metadata = make_uniq<IcebergTableMetadata>(IcebergTableMetadata::FromTableMetadata(
+		    IcebergMetastoreBackend::ReadMetadataFile(context, metadata_location)));
+	} catch (std::exception &ex) {
+		// The drop goes ahead; the purge then keeps the files, as it can't list them either
+		DUCKDB_LOG(context, IcebergLogType,
+		           "Could not read the metadata of dropped table '%s' to check 'gc.enabled': %s", metadata_location,
+		           ex.what());
+		return;
+	}
+	// Like Iceberg's Spark catalog: a table with garbage collection disabled may share files with other tables, so it
+	// is not dropped at all rather than dropped without its files. Only 'true' (the default) allows the purge.
+	auto &properties = metadata->GetTableProperties();
+	auto entry = properties.find("gc.enabled");
+	if (entry != properties.end() && !StringUtil::CIEquals(entry->second, "true")) {
+		throw InvalidInputException("Cannot purge table: GC is disabled (deleting files may corrupt other tables)");
+	}
 }
 
 void IcebergMetastoreCommitRun::RenameTable(IcebergMetastoreCommit &commit) {

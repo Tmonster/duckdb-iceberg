@@ -1,0 +1,187 @@
+# name: test/sql/local/catalog_test_config_setup/catalog_specifc/sql/purge_drop_table.test
+# description: DROP TABLE with and without PURGE_REQUESTED, and with 'gc.enabled' disabled, as in Iceberg's Spark TestDropTable
+# group: [sql]
+
+require-env CATALOG_TEST_CONFIG_SETUP sql
+
+include test/sql/init_requires
+
+# iceberg_metadata() returns absolute paths and glob() paths relative to the working directory, so files are matched by
+# suffix. The listed paths are named 'path', since glob() returns its own 'file' column.
+
+# 'keep' drops without purging, 'purge' with PURGE_REQUESTED; both store their tables in the same warehouse
+statement ok
+ATTACH '{TEST_DIR}/purge_drop_wh' AS keep (TYPE ICEBERG, CATALOG_TYPE 'sql',
+	URI 'duckdb:{TEST_DIR}/purge_drop_keep.duckdb');
+
+statement ok
+ATTACH '{TEST_DIR}/purge_drop_wh' AS purge (TYPE ICEBERG, CATALOG_TYPE 'sql',
+	URI 'duckdb:{TEST_DIR}/purge_drop_purge.duckdb', PURGE_REQUESTED true);
+
+statement ok
+CREATE SCHEMA keep.ns;
+
+statement ok
+CREATE SCHEMA purge.ns;
+
+# testDropTable: a drop without purge keeps the table's manifests and data files
+statement ok
+CREATE TABLE keep.ns.dropped (id INT, name VARCHAR);
+
+statement ok
+INSERT INTO keep.ns.dropped VALUES (1, 'test');
+
+query II
+SELECT * FROM keep.ns.dropped;
+----
+1	test
+
+statement ok
+CREATE TABLE dropped_files AS
+SELECT DISTINCT unnest([manifest_path, file_path]) AS path FROM iceberg_metadata(keep.ns.dropped);
+
+query I
+SELECT count(*) FROM dropped_files;
+----
+2
+
+statement ok
+DROP TABLE keep.ns.dropped;
+
+statement error
+SELECT * FROM keep.ns.dropped;
+----
+does not exist
+
+query I
+SELECT count(*) FROM dropped_files WHERE NOT EXISTS (SELECT 1 FROM glob('{TEST_DIR}/purge_drop_wh/**') g WHERE ends_with(path, g.file));
+----
+0
+
+# testDropTableGCDisabled: likewise with garbage collection disabled
+statement ok
+CREATE TABLE keep.ns.gc_disabled (id INT, name VARCHAR);
+
+statement ok
+INSERT INTO keep.ns.gc_disabled VALUES (1, 'test');
+
+statement ok
+CALL set_iceberg_table_properties(keep.ns.gc_disabled, {'gc.enabled': 'false'});
+
+statement ok
+CREATE TABLE gc_disabled_files AS
+SELECT DISTINCT unnest([manifest_path, file_path]) AS path FROM iceberg_metadata(keep.ns.gc_disabled);
+
+query I
+SELECT count(*) FROM gc_disabled_files;
+----
+2
+
+statement ok
+DROP TABLE keep.ns.gc_disabled;
+
+query I
+SELECT count(*) FROM gc_disabled_files WHERE NOT EXISTS (SELECT 1 FROM glob('{TEST_DIR}/purge_drop_wh/**') g WHERE ends_with(path, g.file));
+----
+0
+
+# testPurgeTable: a purge removes the table's manifests and data files
+statement ok
+CREATE TABLE purge.ns.purged (id INT, name VARCHAR);
+
+statement ok
+INSERT INTO purge.ns.purged VALUES (1, 'test');
+
+query II
+SELECT * FROM purge.ns.purged;
+----
+1	test
+
+statement ok
+CREATE TABLE purged_files AS
+SELECT DISTINCT unnest([manifest_path, file_path]) AS path FROM iceberg_metadata(purge.ns.purged);
+
+query I
+SELECT count(*) FROM purged_files;
+----
+2
+
+statement ok
+DROP TABLE purge.ns.purged;
+
+statement error
+SELECT * FROM purge.ns.purged;
+----
+does not exist
+
+query I
+SELECT count(*) FROM purged_files WHERE EXISTS (SELECT 1 FROM glob('{TEST_DIR}/purge_drop_wh/**') g WHERE ends_with(path, g.file));
+----
+0
+
+# testPurgeTableGCDisabled: a purge of a table with garbage collection disabled fails, and neither drops the table nor
+# removes its files
+statement ok
+CREATE TABLE purge.ns.gc_disabled (id INT, name VARCHAR);
+
+statement ok
+INSERT INTO purge.ns.gc_disabled VALUES (1, 'test');
+
+statement ok
+CALL set_iceberg_table_properties(purge.ns.gc_disabled, {'gc.enabled': 'false'});
+
+statement ok
+CREATE TABLE purge_gc_disabled_files AS
+SELECT DISTINCT unnest([manifest_path, file_path]) AS path FROM iceberg_metadata(purge.ns.gc_disabled);
+
+query I
+SELECT count(*) FROM purge_gc_disabled_files;
+----
+2
+
+statement error
+DROP TABLE purge.ns.gc_disabled;
+----
+Cannot purge table: GC is disabled (deleting files may corrupt other tables)
+
+query II
+SELECT * FROM purge.ns.gc_disabled;
+----
+1	test
+
+query I
+SELECT count(*) FROM purge_gc_disabled_files WHERE NOT EXISTS (SELECT 1 FROM glob('{TEST_DIR}/purge_drop_wh/**') g WHERE ends_with(path, g.file));
+----
+0
+
+# As with Iceberg's boolean properties, only 'true' (in any case) enables garbage collection
+statement ok
+CALL set_iceberg_table_properties(purge.ns.gc_disabled, {'gc.enabled': 'not-a-boolean'});
+
+statement error
+DROP TABLE purge.ns.gc_disabled;
+----
+Cannot purge table: GC is disabled
+
+statement ok
+CALL set_iceberg_table_properties(purge.ns.gc_disabled, {'gc.enabled': 'TRUE'});
+
+statement ok
+DROP TABLE purge.ns.gc_disabled;
+
+query I
+SELECT count(*) FROM purge_gc_disabled_files WHERE EXISTS (SELECT 1 FROM glob('{TEST_DIR}/purge_drop_wh/**') g WHERE ends_with(path, g.file));
+----
+0
+
+# The refused purge was not left half done: the transaction that failed can be followed by a successful one
+statement ok
+CREATE TABLE purge.ns.after (id INT);
+
+statement ok
+INSERT INTO purge.ns.after VALUES (1);
+
+query I
+SELECT * FROM purge.ns.after;
+----
+1
